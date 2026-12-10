@@ -63,6 +63,7 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
     namespace_id=$(resolve_user_namespace_id "$REPO_NAMESPACE" || true)
     if [[ -z "$namespace_id" ]]; then
       echo "[SKIP] user not found on new GitLab: $REPO_NAMESPACE (先执行 ./gitlab-migrate-users.sh 2)"
+      echo "[HINT] 若该用户旧实例为 blocked，需在 config.sh 设置 INCLUDE_BLOCKED_USERS=personal（或 true）后重跑 user 步骤 1/2"
       echo "$project_path|$REPO_NAMESPACE" >> projects_skipped_user.txt
       continue
     fi

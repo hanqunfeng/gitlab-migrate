@@ -55,20 +55,37 @@
 | 5 | 并行 `git push --mirror` 到新 GitLab |
 | 6 | 统计成功/失败数量 |
 
-### 3.2 用户迁移（3 步，独立入口）
+### 3.2 用户迁移（3 步 + 可选第 4 步，独立入口）
 
 ```
-用户步骤 1           用户步骤 2              用户步骤 3
-收集项目访问用户  →  在新实例创建本地用户  →  同步 Group/Project 成员
+用户步骤 1           用户步骤 2              用户步骤 3                  用户步骤 4（可选）
+收集项目访问用户  →  在新实例创建本地用户  →  同步 Group/Project 成员  →  恢复 blocked 状态
 ```
 
 用户迁移与仓库迁移 **解耦**，可按需执行，不影响仓库步骤编号。
+
+其中**第 4 步用于处理离职账号**：有些用户虽然已被 block，名下却还有个人项目。直接跳过会导致这些项目无法创建，因此工具支持在 `scripts/config.sh` 设置 `INCLUDE_BLOCKED_USERS`：
+
+| 取值 | 行为 |
+|:-----|:-----|
+| `false`（默认） | 跳过所有 blocked 用户 |
+| `personal`（推荐） | 只收集在 `repos.txt` 中拥有个人项目的 blocked 用户，避免为无关的离职账号建号、发邮件 |
+| `true` | 收集全部 blocked 用户 |
+
+选定范围后，流程是：
+
+1. 用户步骤 1 按范围收集 `blocked` 用户（保留原 `state`）；
+2. 用户步骤 2 正常创建账号（GitLab 新建用户默认 active），并记录到 `users_to_block.txt`；
+3. 仓库步骤 3/4/5 以 active 状态完成项目创建与推送；
+4. 最后执行用户步骤 4，把这些账号重新 block 回去。
+
+> 顺序很重要：**先迁移项目，后恢复 blocked**。blocked 用户的 namespace 下可能无法创建项目或推送代码。
 
 ### 3.3 迁移范围
 
 **包含**：
 - Git 仓库数据（分支、标签、完整提交历史）
-- 用户账号与 Group / Project 成员权限
+- 用户账号与 Group / Project 成员权限（含 blocked 账号状态的可选恢复）
 
 **不包含**：
 - Issue、Merge Request、Wiki
@@ -126,6 +143,22 @@ user|hanqunfeng|wifitest|https://gitlab.example.com/hanqunfeng/wifitest.git
 
 步骤 5 支持配置 `CONCURRENCY`（默认 6），多仓库并行 mirror push，大幅缩短大批量迁移耗时。
 
+### 4.5 离职账号与个人项目的正确处理
+
+真实迁移中经常遇到：某个用户早已被 block，但名下还有个人项目。直接跳过该用户，会造成这些项目无法创建；直接创建账号并保持可用，又违背安全要求。工具的处理方式是「先迁移、后恢复」：
+
+| 阶段 | 行为 |
+|------|------|
+| 用户步骤 1 | 按 `INCLUDE_BLOCKED_USERS` 收集 `blocked` / `ldap_blocked` 用户，`users.txt` 保留原 `state` |
+| 用户步骤 2 | 正常创建（新建用户默认 active），写入 `users_to_block.txt` |
+| 仓库步骤 3/4/5 | 账号处于 active，个人项目正常创建、推送 |
+| 用户步骤 4 | 按 `users_to_block.txt` 重新 block；已是 blocked 则跳过（幂等） |
+
+### 4.6 两个容易踩的坑
+
+- **username 必须与旧个人 namespace 一致**：仓库步骤 3 是用 `repos.txt` 里的旧 username 去解析个人 namespace 的。若脚本因为顶级路径冲突自动把 `zhangwen` 改成 `zhangwen-user`，其个人项目就会被永久跳过。因此对拥有个人项目的用户，工具不会降级用户名，而是直接报错并要求先释放路径。
+- **含点号的项目路径**：Rails 会把路径末段的 `.xxx` 当成响应格式，`ns/foo_1.1_bar` 会被解析成 `id=ns/foo_1` + `format=1_bar`，请求直接 302 到登录页。工具统一把 `.` 编码为 `%2E` 来规避。
+
 ---
 
 ## 五、快速上手
@@ -155,6 +188,7 @@ cp scripts/config.example.sh scripts/config.sh
 | `OLD_TOKEN` | 源实例 PAT（`read_repository` 或 `api`） |
 | `NEW_TOKEN` | 目标实例 PAT（`api` + `write_repository`） |
 | `CONCURRENCY` | 并行 push 数量，默认 `6` |
+| `INCLUDE_BLOCKED_USERS` | blocked 用户收集范围：`false`（默认）/ `personal`（仅拥有个人项目的，推荐）/ `true`（全部） |
 
 ```bash
 # 添加执行权限
@@ -187,6 +221,7 @@ chmod +x gitlab-migrate.sh gitlab-migrate-users.sh scripts/*.sh
 ./gitlab-migrate.sh 4 5 6          # clone / push / 汇总
 
 ./gitlab-migrate-users.sh 3        # 同步成员关系
+./gitlab-migrate-users.sh 4        # 可选：把旧实例 blocked 的账号重新 block
 ```
 
 ---

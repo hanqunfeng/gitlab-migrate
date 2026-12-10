@@ -13,6 +13,8 @@
 # 输出文件（位于 WORKDIR）：
 # - users_mapped.txt：old_id|new_id|username|email
 # - users_created.txt：本次新创建的用户名（用于审计/通知/回滚）
+# - users_to_block.txt：旧实例为 blocked、已在新实例创建的用户
+#   （old_id|new_id|username|state，迁移完成后用 `./gitlab-migrate-users.sh 4` 统一重新 block）
 #
 # 依赖：
 # - curl、jq
@@ -26,6 +28,15 @@
 # - GitLab 的 username 与顶级 group path 共享命名空间
 # - 如果目标实例上存在同名 Group（例如误把个人 namespace 当成 Group 创建），会导致无法创建同名用户
 # - 脚本会检测 group path 冲突并尝试备用 username（如 `${username}-user` 或 display_name）
+# - 例外：若该用户在旧实例拥有个人项目（repos.txt 中存在 `user|<username>|...`），
+#   备用 username 会让个人项目路径对不上（步骤 3 按旧 username 解析 namespace），
+#   因此这种情况不做降级，直接失败并提示人工释放路径
+#
+# blocked 用户：
+# - 步骤 1 设置 INCLUDE_BLOCKED_USERS=personal/true 后，blocked 用户也会出现在 users.txt
+# - 这里正常创建（GitLab 新建用户默认 active），并记录到 users_to_block.txt
+# - 不要在创建后立即 block：blocked 用户的 namespace 下可能无法创建项目；
+#   请等项目迁移（./gitlab-migrate.sh 3 4 5）完成后再执行 `./gitlab-migrate-users.sh 4`
 #
 # 重跑语义：
 # - 每次执行会覆盖 users_mapped.txt / users_created.txt
@@ -50,6 +61,7 @@ echo "[INFO] USER STEP 2: Creating users on new GitLab (api/${NEW_API})..."
 
 > users_mapped.txt
 > users_created.txt
+> users_to_block.txt
 
 created=0
 mapped=0
@@ -143,8 +155,32 @@ map_existing_user() {
   mapped=$((mapped + 1))
 }
 
-while IFS='|' read -r old_id username email name _state || [[ -n "${old_id:-}" ]]; do
+# 旧实例中该用户是否拥有个人项目（repos.txt 行格式：user|<namespace>|<project>|url）
+# 若拥有，个人项目的 namespace 路径必须与 username 完全一致，不能使用备用 username。
+user_owns_personal_projects() {
+  local username=$1
+  [[ -s repos.txt ]] || return 1
+  grep -qF "user|${username}|" repos.txt
+}
+
+# 记录「旧实例 blocked、已在新实例创建」的用户，供迁移完成后统一 block
+note_pending_block() {
+  local old_id=$1
+  local new_id=$2
+  local username=$3
+  local state=$4
+
+  [[ "$state" == "active" ]] && return 0
+
+  echo "$old_id|$new_id|$username|$state" >> users_to_block.txt
+  echo "[WARN] $username 在旧实例为 $state，已记录到 users_to_block.txt"
+  echo "[WARN] 请在项目迁移（./gitlab-migrate.sh 3 4 5）完成后再执行: ./gitlab-migrate-users.sh 4"
+}
+
+while IFS='|' read -r old_id username email name state || [[ -n "${old_id:-}" ]]; do
   [[ -z "${old_id:-}" ]] && continue
+  # 兼容早期只有 4 列的 users.txt（无 state 字段）
+  state=${state:-active}
 
   echo "[USER] $username ($email)"
 
@@ -152,6 +188,10 @@ while IFS='|' read -r old_id username email name _state || [[ -n "${old_id:-}" ]
 
   if [[ -n "$existing_id" ]]; then
     map_existing_user "$old_id" "$existing_id" "$username" "$email" "user exists"
+    if [[ "$state" != "active" ]]; then
+      # 已存在的用户不自动 block（避免误伤新实例上正常使用的账号），仅提示
+      echo "[WARN] $username 在旧实例为 $state，新实例已存在；如需状态一致请手动 block"
+    fi
     continue
   fi
 
@@ -167,6 +207,7 @@ while IFS='|' read -r old_id username email name _state || [[ -n "${old_id:-}" ]
     echo "$username" >> users_created.txt
     echo "[CREATED] user: $username (new_id=$new_id)"
     created=$((created + 1))
+    note_pending_block "$old_id" "$new_id" "$username" "$state"
     continue
   fi
 
@@ -179,6 +220,17 @@ while IFS='|' read -r old_id username email name _state || [[ -n "${old_id:-}" ]
 
   resolved=false
   if [[ "$username_taken" == "true" ]]; then
+    # 拥有个人项目的用户不能降级为备用 username：
+    # 步骤 3（创建项目）用 repos.txt 里的旧 username 解析个人 namespace，
+    # username 一旦改变，其个人项目会被永久 [SKIP]。
+    if user_owns_personal_projects "$username"; then
+      echo "[FAIL] $username 在旧实例拥有个人项目，不能使用备用 username 创建"
+      echo "[HINT] 请先释放新实例顶级路径 '$username'（删除同名 Group / 重命名冲突用户），再重跑本步骤"
+      echo "[HINT] 涉及的项目见 repos.txt 中 user|$username| 开头的行"
+      failed=$((failed + 1))
+      continue
+    fi
+
     # 先再查一遍“是否其实已存在”（并发创建、或前一步创建成功但本地判断失败等边缘场景）
     alt_id=$(find_new_user_id "$username" "$email" || true)
     if [[ -n "$alt_id" ]]; then
@@ -200,6 +252,7 @@ while IFS='|' read -r old_id username email name _state || [[ -n "${old_id:-}" ]
           echo "$alt_username" >> users_created.txt
           echo "[CREATED] user: $alt_username (原 username=$username 与 Group 冲突, new_id=$new_id)"
           created=$((created + 1))
+          note_pending_block "$old_id" "$new_id" "$alt_username" "$state"
           resolved=true
           break
         fi
@@ -213,6 +266,9 @@ while IFS='|' read -r old_id username email name _state || [[ -n "${old_id:-}" ]
     if group_path_exists "$username"; then
       echo "[HINT] Group '$username' 已存在，无法使用同名 username。可删除该 Group 或手动指定备用用户名。"
     fi
+    if user_owns_personal_projects "$username"; then
+      echo "[HINT] 该用户在旧实例拥有个人项目，新 username 必须与旧 username 完全一致，否则其个人项目无法迁移"
+    fi
     failed=$((failed + 1))
   fi
 
@@ -220,3 +276,8 @@ done < users.txt
 
 echo "[INFO] Created: $created, mapped existing: $mapped, failed: $failed"
 echo "[INFO] Output: users_mapped.txt ($(wc -l < users_mapped.txt | tr -d ' ') lines)"
+
+if [[ -s users_to_block.txt ]]; then
+  echo "[WARN] users_to_block.txt: $(wc -l < users_to_block.txt | tr -d ' ') 个用户在新实例创建时旧状态为 blocked"
+  echo "[WARN] 请在项目迁移（./gitlab-migrate.sh 3 4 5）完成后再执行: ./gitlab-migrate-users.sh 4"
+fi

@@ -8,6 +8,15 @@
 #   - 在新实例创建本地用户（步骤 2）
 #   - 在新实例同步成员关系（步骤 3）
 #
+# blocked 用户处理：
+# - 默认跳过旧实例中非 active 的用户（避免为离职账号创建可用账号）
+# - 部分 blocked 用户仍拥有个人项目（user namespace），若不创建会导致其项目无法迁移；
+#   此时可通过 config.sh 的 INCLUDE_BLOCKED_USERS 控制收集范围：
+#   - false（默认）：全部跳过
+#   - personal（推荐）：只收集在 repos.txt 中拥有个人项目（user|<username>|...）的 blocked 用户
+#   - true：收集全部 blocked 用户（会为无个人项目的离职账号也创建账号）
+#   被收集的 blocked 用户由步骤 2 创建账号并写入 users_to_block.txt，迁移完成后用步骤 4 统一重新 block
+#
 # 收集策略（两阶段）：
 # - Phase A：对 repos.txt 中出现的所有 group namespace 去重后拉取 group members
 #   - 这是“继承权限”的主要来源（很多用户并不是项目直接成员，而是通过 group 成员继承）
@@ -45,6 +54,20 @@ fix_repos_txt
 
 OLD_API=$(resolve_api_version old)
 
+# blocked 用户收集范围（默认 false）：
+# - false    ：跳过所有 blocked 用户
+# - personal ：只收集在 repos.txt 中拥有个人项目（user|<username>|...）的 blocked 用户（推荐）
+# - true     ：收集全部 blocked 用户
+# 被收集的 blocked 用户由步骤 2 创建账号并记录到 users_to_block.txt，步骤 4 负责重新 block。
+INCLUDE_BLOCKED_USERS="${INCLUDE_BLOCKED_USERS:-false}"
+
+# 该用户名是否是 repos.txt 中某些个人项目的 namespace
+user_owns_personal_project() {
+  local username=$1
+  [[ -s repos.txt ]] || return 1
+  grep -qF "user|${username}|" repos.txt
+}
+
 if [[ ! -s repos.txt ]]; then
   echo "[ERROR] repos.txt 不存在或为空"
   echo "请先执行: ./gitlab-migrate.sh 1"
@@ -59,18 +82,21 @@ echo "[INFO] USER STEP 1: Fetch users with project access (api/${OLD_API})..."
 declare -A seen_user_ids
 declare -A processed_groups
 
+# 注意：本脚本是 set -euo pipefail，且本函数常被单独调用（不是在 if/while 条件里）。
+# 若最后一条命令返回非 0，会导致整个脚本静默退出（曾经在个人项目 owner 补齐时踩到过），
+# 所以这里用 if 而不是 `[[ ... ]] && ...`，并显式 return 0。
 record_user_id() {
-  local uid=$1
-  [[ -n "$uid" && "$uid" != "null" ]] && seen_user_ids["$uid"]=1
+  local uid=${1:-}
+  if [[ -n "$uid" && "$uid" != "null" ]]; then
+    seen_user_ids["$uid"]=1
+  fi
+  return 0
 }
 
-# 按 username 精确匹配用户 id（v3 的 ?username= 可能返回多用户列表）
-lookup_user_id_by_username() {
-  local username=$1
-  local resp
-
-  resp=$(gitlab_curl_json "$OLD_GITLAB" "$OLD_TOKEN" "$OLD_API" \
-    "/users?username=$(urlencode "$username")" 2>/dev/null) || return 1
+# 从用户列表响应中按 username 精确取 id（空结果输出空字符串，不返回非 0）
+_filter_user_id() {
+  local resp="${1:-[]}"
+  local username=$2
 
   echo "$resp" | jq -r --arg u "$username" '
     if type == "array" then
@@ -78,7 +104,48 @@ lookup_user_id_by_username() {
     else
       (.id // empty)
     end
-  '
+  ' 2>/dev/null || true
+}
+
+# 按 username 精确匹配用户 id
+# v4 的 ?username= 正常；v3 会忽略该参数直接返回全量第一页，
+# 因此依次尝试 username 过滤 → search → 分页扫描本地精确匹配。
+lookup_user_id_by_username() {
+  local username=$1
+  local resp uid page=1 count max_pages=200
+
+  resp=$(gitlab_curl_json "$OLD_GITLAB" "$OLD_TOKEN" "$OLD_API" \
+    "/users?username=$(urlencode "$username")" 2>/dev/null) || resp=""
+  uid=$(_filter_user_id "$resp" "$username")
+  if [[ -n "$uid" ]]; then
+    echo "$uid"
+    return 0
+  fi
+
+  resp=$(gitlab_curl_json "$OLD_GITLAB" "$OLD_TOKEN" "$OLD_API" \
+    "/users?search=$(urlencode "$username")" 2>/dev/null) || resp=""
+  uid=$(_filter_user_id "$resp" "$username")
+  if [[ -n "$uid" ]]; then
+    echo "$uid"
+    return 0
+  fi
+
+  while [[ "$page" -le "$max_pages" ]]; do
+    resp=$(gitlab_curl_json "$OLD_GITLAB" "$OLD_TOKEN" "$OLD_API" \
+      "/users?per_page=100&page=${page}" 2>/dev/null) || return 1
+    uid=$(_filter_user_id "$resp" "$username")
+    if [[ -n "$uid" ]]; then
+      echo "$uid"
+      return 0
+    fi
+    count=$(echo "$resp" | jq 'if type == "array" then length else 0 end' 2>/dev/null) || count=0
+    if [[ "$count" -lt 100 ]]; then
+      break
+    fi
+    page=$((page + 1))
+  done
+
+  return 1
 }
 
 count_seen_users() {
@@ -95,12 +162,20 @@ ingest_members() {
   local label=$2
   local before
   before=$(count_seen_users)
-  local fetch_status=0
+  local members fetch_status=0
+
+  # 注意：必须用命令替换捕获输出，不能用 `done < <(...)`。
+  # 进程替换在子 shell 中执行，里面的 `|| fetch_status=1` 赋值父 shell 读不到，
+  # 会出现“拉取失败却打印 +0 user(s)”的假成功（例如含 "." 的 project 路径）。
+  if ! members=$(gitlab_fetch_members "$OLD_GITLAB" "$OLD_TOKEN" "$OLD_API" "$members_path"); then
+    fetch_status=1
+  fi
 
   while IFS= read -r member; do
-    [[ -z "$member" ]] && continue
-    record_user_id "$(echo "$member" | jq -r '.id')"
-  done < <(gitlab_fetch_members "$OLD_GITLAB" "$OLD_TOKEN" "$OLD_API" "$members_path" || fetch_status=1)
+    if [[ -n "$member" ]]; then
+      record_user_id "$(echo "$member" | jq -r '.id')"
+    fi
+  done <<< "$members"
 
   local added=$(($(count_seen_users) - before))
   if [[ "$fetch_status" -ne 0 ]]; then
@@ -224,6 +299,7 @@ users_tmp=$(mktemp)
 : > "$users_tmp"
 skipped=0
 fetched=0
+blocked_included=0
 
 for uid in "${!seen_user_ids[@]}"; do
   detail=""
@@ -240,15 +316,41 @@ for uid in "${!seen_user_ids[@]}"; do
     continue
   fi
 
+  username=$(echo "$detail" | jq -r '.username')
+
   state=$(echo "$detail" | jq -r '.state // "active"')
   if [[ "$state" != "active" ]]; then
-    username=$(echo "$detail" | jq -r '.username // "unknown"')
-    echo "[SKIP] inactive user: $username (state=$state)"
-    skipped=$((skipped + 1))
-    continue
-  fi
+    case "$state" in
+      blocked|ldap_blocked)
+        # 按 INCLUDE_BLOCKED_USERS 决定是否收集：
+        # false 全跳过；personal 只收集拥有个人项目的；true 全收集
+        include_blocked=false
+        if [[ "$INCLUDE_BLOCKED_USERS" == "true" ]]; then
+          include_blocked=true
+        elif [[ "$INCLUDE_BLOCKED_USERS" == "personal" ]] && user_owns_personal_project "$username"; then
+          include_blocked=true
+        fi
 
-  username=$(echo "$detail" | jq -r '.username')
+        if [[ "$include_blocked" == "true" ]]; then
+          echo "[WARN] include blocked user: $username (state=$state)"
+          blocked_included=$((blocked_included + 1))
+        else
+          if [[ "$INCLUDE_BLOCKED_USERS" == "personal" ]]; then
+            echo "[SKIP] inactive user: $username (state=$state; 无个人项目，不需要创建账号)"
+          else
+            echo "[SKIP] inactive user: $username (state=$state; 需要时设置 INCLUDE_BLOCKED_USERS=true|personal)"
+          fi
+          skipped=$((skipped + 1))
+          continue
+        fi
+        ;;
+      *)
+        echo "[SKIP] inactive user: $username (state=$state)"
+        skipped=$((skipped + 1))
+        continue
+        ;;
+    esac
+  fi
   email=$(echo "$detail" | jq -r '.email // empty')
   name=$(echo "$detail" | jq -r '.name // empty')
 
@@ -265,4 +367,7 @@ done
 mv "$users_tmp" users.txt
 
 echo "[INFO] Users collected: $fetched (skipped: $skipped)"
+if [[ "$blocked_included" -gt 0 ]]; then
+  echo "[WARN] 其中 $blocked_included 个用户旧状态为 blocked（步骤 2 会创建并记录到 users_to_block.txt）"
+fi
 echo "[INFO] Output: users.txt ($(wc -l < users.txt | tr -d ' ') lines)"

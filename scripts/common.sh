@@ -136,8 +136,12 @@ resolve_user_namespace_id() {
 }
 
 # URL 编码，用于 GitLab API 路径参数（如 group/project 中的斜杠）
+# 额外把 "." 编码成 %2E：Rails 会把路径最后一段里的 ".xxx" 当成响应格式（format），
+# 于是 `/projects/ns/foo_1.2_bar` 会被解析成 id=ns/foo_1 + format=2_bar，
+# 请求落到非 API 路由并 302 到登录页 / 返回 {"error":"You need to sign in..."}。
+# 编码后 id 仍能正确解析（%2E 只在 query/form 值里也等价于 "."，不影响其他调用）。
 urlencode() {
-  jq -nr --arg v "$1" '$v|@uri'
+  jq -nr --arg v "$1" '$v|@uri|gsub("\\."; "%2E")'
 }
 
 # 解析 GitLab API 版本（old 默认 v3，new 默认 v4）
