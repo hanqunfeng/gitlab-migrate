@@ -156,6 +156,8 @@ cp scripts/config.example.sh scripts/config.sh
 | `NEW_TOKEN` | 目标实例 PAT，需 `api` + `write_repository` 权限 |
 | `CONCURRENCY` | 步骤 5 并行 push 数量，默认 `6` |
 | `GIT_PROTOCOL` | 步骤 4/5 的 git 传输：`https`（默认）或 `ssh`。API 仍用 Token；`ssh` 时脚本把 HTTPS 地址换成 `git@主机:路径.git` |
+| `GIT_RETRY_TIMES` | 步骤 4/5 网络中断后的重试次数，默认 `3`；设为 `0` 关闭。远端 `Out of memory` 不重试 |
+| `GIT_RETRY_INTERVAL` | 上述重试的间隔秒数，默认 `15` |
 | `MIGRATE_VISIBILITY` | 是否对齐旧实例可见性，默认 `true`；设为 `false` 则沿用目标实例默认值 |
 | `OLD_GITLAB_API_VERSION` | 源实例 API 版本，见下表，默认 `v3` |
 | `NEW_GITLAB_API_VERSION` | 目标实例 API 版本，**固定填 `v4`**，默认 `v4` |
@@ -394,7 +396,7 @@ git config --global http.postBuffer 524288000
 ./gitlab-migrate.sh 4
 ```
 
-这是本机 git 的全局设置，对后续 HTTPS clone/push 都生效。仍反复失败时，再改 `GIT_PROTOCOL="ssh"`（见「使用 SSH 传输」）。
+这是本机 git 的全局设置，只影响之后的 HTTPS clone/push。两种传输方式的差异和各自要注意的地方见「HTTPS 与 SSH」。
 
 步骤 4 已 clone 的本地裸仓库会自动跳过，中断后可继续用同一命令续跑。步骤 5 不会自动跳过已成功项，可按 `success.log` / `fail.log` 自行决定是否复跑。
 
@@ -427,30 +429,48 @@ OLD_GIT_PASSWORD="your-login-password"
 
 或者直接交互运行 `./gitlab-migrate.sh 4`，脚本检测到 `private_token` 后会提示输入密码（密码不落盘）。
 
-### 使用 SSH 传输
+### HTTPS 与 SSH
 
-`repos.txt` 和 `OLD_GITLAB` / `NEW_GITLAB` 保持 HTTPS。`GIT_PROTOCOL="ssh"` 时，步骤 4/5 自行替换前缀：
+步骤 4/5 用 `GIT_PROTOCOL` 选择传输方式，默认 `https`。`repos.txt` 和 `OLD_GITLAB` / `NEW_GITLAB` 保持 HTTPS；设为 `ssh` 时，脚本把地址换成 `git@主机:路径.git`：
 
 ```text
 https://gitlab.example.com/group/project.git
 git@gitlab.example.com:group/project.git
 ```
 
-API（步骤 1–3、7 和用户迁移）仍然使用 `OLD_TOKEN` / `NEW_TOKEN`。SSH 只替代 git clone / push。
+API（步骤 1–3、7 和用户迁移）两种方式都仍然使用 `OLD_TOKEN` / `NEW_TOKEN`。
 
-1. 本机生成密钥（已有可跳过），把公钥加到旧、新 GitLab 上有读/写权限的账号。
-2. 先确认能登录，避免 `nohup` 时卡在主机指纹确认：
+两边网络都正常时，峰值带宽差不多。大仓库走 HTTPS 时，pack 要经过 Git smart HTTP 和 TLS，中途容易被断开，看起来就像变慢或失败。SSH 在一条通道里直接传 pack，不经过这层 HTTP，大仓库通常更稳，也不用配置 `http.postBuffer`。
+
+**两种方式都要注意：**
+
+- 仓库多或体积大时耗时长，用 `nohup` 后台跑。
+- 步骤 4 已存在的本地裸仓库会 `[SKIP]`。中途从 HTTPS 改成 SSH（或反过来）再跑，已完成的不会重克隆；失败时删掉的残缺目录会按当前协议重新 clone。
+- 步骤 5 不会跳过已成功项。换协议后会把所有本地裸仓库再 `push --mirror` 一次；远端没有被人改过时，只是再对齐 refs。
+- 步骤 5 并发过高时，新实例可能拒绝连接或返回 502/503，把 `CONCURRENCY` 调低。
+- 网络中断（`curl 56`、连接重置、超时，以及**没有**伴随 `Out of memory` 的 `early EOF`）会自动重试，默认再试 3 次、间隔 15 秒，用 `GIT_RETRY_TIMES` / `GIT_RETRY_INTERVAL` 调整。
+- 日志里出现 `Out of memory` 或 `malloc failed` 时不重试。这是对应 GitLab 打包时内存不足；后面的 `early EOF`、`possible repository corruption` 是连带报错。到那台机器上用 git 用户设置 `pack.windowMemory 100m`、`pack.threads 1`，或给机器加 swap，然后再重跑。
+
+**HTTPS 额外注意：**
+
+- git 认证是账号密码、OAuth token 或真正的 PAT（GitLab ≥ 8.11）。旧版 `private_token` 只能调 API，不能用于 clone。`nohup` 下无法输入密码，须事先写好 `OLD_GIT_PASSWORD`。
+- 大仓库中断时，日志常见 `RPC failed; curl 56`、`unexpected eof while reading`、`the remote end hung up unexpectedly`。先把 HTTP 缓冲调到 500MB 再重跑：`git config --global http.postBuffer 524288000`。这项配置只影响 HTTPS。
+
+**SSH 额外注意：**
+
+- 跑迁移的机器要能连上旧、新实例的 SSH 端口（默认 22）。端口不同时，在 `~/.ssh/config` 里为该主机指定 `Port`。
+- 旧实例建议用 RSA。生成后把公钥加到两边有读/写权限的账号，并先确认能登录，避免 `nohup` 卡在主机指纹或口令上：
 
 ```bash
+ssh-keygen -t rsa -b 4096 -C "gitlab-migrate"
+cat ~/.ssh/id_rsa.pub
 ssh -T git@旧GitLab主机
 ssh -T git@新GitLab主机
 ```
 
-3. 在 `scripts/config.sh` 设置 `GIT_PROTOCOL="ssh"` 后执行步骤 4、5。未设置时默认 `https`，已有配置不用改。
-
-中途从 HTTPS 改成 SSH 再跑：步骤 4 已存在的本地裸仓库仍 `[SKIP]`，不会重克隆；失败时删掉的残缺目录会用 SSH 重新 clone。步骤 5 会把所有本地裸仓库再 push 一次（含已成功项），远端没有被人改过时只是再对齐 refs。
-
-SSH 默认端口 22。实例若使用其他端口，在 `~/.ssh/config` 里为该主机指定 `Port`。
+- 密钥口令留空，或先 `ssh-add`。设了口令又没放进 agent 时，后台任务会停在输入口令。
+- 确认能登录后，在 `scripts/config.sh` 设置 `GIT_PROTOCOL="ssh"`。未设置时默认 `https`。
+- 并发过高时，新实例的 sshd 可能直接拒绝新连接，同样把 `CONCURRENCY` 调低。
 
 手动测试 clone 示例：
 

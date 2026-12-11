@@ -28,6 +28,7 @@
 #
 # 行为与重跑语义：
 # - 本步骤不会自动跳过已成功项目；重复执行会再次对所有裸仓库尝试 push
+# - 网络中断会按 GIT_RETRY_TIMES 重试；远端 Out of memory 不重试，记入 fail.log 后继续其他仓库
 # - 建议结合 success.log / fail.log 做复跑策略（例如仅重试失败项）
 #
 # 注意：
@@ -87,18 +88,31 @@ push_repo() {
 
   # GIT_TERMINAL_PROMPT=0：凭据缺失/被拒时直接失败，避免等待交互输入而挂起
   # HTTPS 使用 NEW_TOKEN，日志中不暴露 token；SSH 使用本机密钥
+  # 网络中断由 git_retry_loop 重试；Out of memory 返回 10，不重试
+  local push_rc=0
   if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
     GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}" \
       GIT_TERMINAL_PROMPT=0 \
-      git push --mirror "$url" \
-      && echo "[OK] $group/$project" >> ../../success.log \
-      || echo "[FAIL] $group/$project" >> ../../fail.log
+      git_retry_loop new : -- \
+      git push --mirror "$url" || push_rc=$?
   else
     GIT_TERMINAL_PROMPT=0 \
+      git_retry_loop new : -- \
       git -c "credential.helper=!f() { echo \"username=${NEW_GIT_USER}\"; echo \"password=${NEW_TOKEN}\"; }; f" \
-      push --mirror "$url" \
-      && echo "[OK] $group/$project" >> ../../success.log \
-      || echo "[FAIL] $group/$project" >> ../../fail.log
+      push --mirror "$url" || push_rc=$?
+  fi
+
+  if [[ "$push_rc" -eq 0 ]]; then
+    echo "[OK] $group/$project" >> ../../success.log
+  else
+    echo "[FAIL] $group/$project" >> ../../fail.log
+    if [[ "$push_rc" -ne 10 && "$push_rc" -ne 11 ]]; then
+      if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
+        echo "[HINT] 请确认公钥已加到新 GitLab，且该账号有权限推送 $group/$project。" >&2
+      else
+        echo "[HINT] 请确认 NEW_TOKEN 具备 write_repository，且有权限推送 $group/$project。" >&2
+      fi
+    fi
   fi
 
   cd - > /dev/null
@@ -109,10 +123,15 @@ push_repo() {
 # 必须 export -f 才能在子进程里调用 push_repo。
 export -f push_repo
 export -f git_transport_url
+export -f git_failure_kind
+export -f git_print_oom_hint
+export -f git_retry_loop
 export NEW_GITLAB
 export NEW_TOKEN
 export NEW_GIT_USER
 export GIT_PROTOCOL
+export GIT_RETRY_TIMES
+export GIT_RETRY_INTERVAL
 
 find . -type d -name "*.git" | xargs -n 1 -P $CONCURRENCY bash -c '
   push_repo "$0"

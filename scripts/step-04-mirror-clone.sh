@@ -27,7 +27,8 @@
 #
 # 行为与重跑语义：
 # - 若本地目标目录已存在则 [SKIP] 并跳过；可安全重跑（断点续传）
-# - clone 过程中中断/失败可能留下不完整裸仓库目录，建议删除该目录后重试
+# - 网络中断会按 GIT_RETRY_TIMES 重试；远端 Out of memory 不重试，并打印处理说明
+# - clone 失败会删除不完整目录，避免下次被 [SKIP] 误判
 #
 # 注意：
 # - 该步骤对旧实例只有读操作，但会产生大量网络与磁盘 IO（仓库大/数量多时耗时明显）
@@ -114,29 +115,36 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
   fi
   echo "[CLONE] $clone_url"
 
+  # 每次尝试前删掉残缺目录，避免重试时被 [SKIP]，也避免 git 拒绝写入已存在的目录
+  cleanup_clone_dir() { rm -rf -- "$dir"; }
+
   # GIT_TERMINAL_PROMPT=0 禁止交互式输入：凭据缺失/被拒时直接报错，避免卡在密码输入
   # HTTPS 凭据通过环境变量传给 helper，避免密码出现在 argv（ps 可见）
-  clone_ok=0
+  # 网络中断由 git_retry_loop 重试；Out of memory 返回 10，不重试
+  clone_rc=0
   if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
     GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}" \
       GIT_TERMINAL_PROMPT=0 \
-      git clone --mirror "$clone_url" "$dir" && clone_ok=1 || true
+      git_retry_loop old cleanup_clone_dir -- \
+      git clone --mirror "$clone_url" "$dir" || clone_rc=$?
   else
     GIT_AUTH_USER="$OLD_AUTH_USER" GIT_AUTH_PASS="$OLD_AUTH_PASS" GIT_TERMINAL_PROMPT=0 \
+      git_retry_loop old cleanup_clone_dir -- \
       git -c 'credential.helper=!f() { echo "username=$GIT_AUTH_USER"; echo "password=$GIT_AUTH_PASS"; }; f' \
-      clone --mirror "$clone_url" "$dir" && clone_ok=1 || true
+      clone --mirror "$clone_url" "$dir" || clone_rc=$?
   fi
 
-  if [[ "$clone_ok" -ne 1 ]]; then
-    # clone 失败时 git 可能留下不完整目录；清掉以免下次被 [SKIP] 误判
-    rm -rf -- "$dir"
+  if [[ "$clone_rc" -ne 0 ]]; then
     echo "[ERROR] clone 失败：$clone_url" >&2
+    if [[ "$clone_rc" -eq 10 || "$clone_rc" -eq 11 ]]; then
+      exit 1
+    fi
     if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
       echo "[HINT] 请确认公钥已加到旧 GitLab，且该账号有权限读取此仓库。" >&2
-      echo "[HINT] 先执行 ssh -T git@<主机> 写入 known_hosts。详见 README「使用 SSH 传输」。" >&2
+      echo "[HINT] 先执行 ssh -T git@<主机> 写入 known_hosts。详见 README「HTTPS 与 SSH」。" >&2
     else
       echo "[HINT] 请确认密码/OAuth token 正确，且该账号有权限读取此仓库。" >&2
-      echo "[HINT] 也可把 GIT_PROTOCOL 设为 ssh。详见 README「认证说明」。" >&2
+      echo "[HINT] 也可把 GIT_PROTOCOL 设为 ssh。详见 README「HTTPS 与 SSH」。" >&2
     fi
     exit 1
   fi
