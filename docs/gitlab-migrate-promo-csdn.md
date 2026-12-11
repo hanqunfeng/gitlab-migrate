@@ -149,7 +149,7 @@ user|hanqunfeng|wifitest|https://gitlab.example.com/hanqunfeng/wifitest.git|inte
 | 2 | Group 已存在（已存在资源的可见性不会被本步骤修改） |
 | 3 | Project 已存在（按 `namespace/project` 路径判断） |
 | 4 | 本地 `{namespace}/{project}.git/` 目录已存在 |
-| 5 | 无自动跳过，失败项记录在 `fail.log`，可单独重试 |
+| 5 | 无自动跳过已成功项；空仓库（无分支/标签）直接跳过。失败项记录在 `fail.log` |
 | 7 | 已是目标可见性则跳过；找不到资源则告警并继续（幂等） |
 | 用户 2 | 用户已存在（按 username / email 匹配） |
 | 用户 3 | 成员已存在且权限足够则跳过，否则尝试提升 |
@@ -310,7 +310,7 @@ git config --global http.postBuffer 524288000
 
 这是本机 git 的全局设置，只影响之后的 HTTPS clone/push。两种方式的差异见「5.7」。
 
-步骤 4 已存在的本地裸仓库会自动跳过，可安全续跑；步骤 5 无自动跳过，可结合 `success.log` / `fail.log` 决定是否复跑。
+步骤 4 已存在的本地裸仓库会自动跳过，可安全续跑。步骤 5 不会跳过已成功项；每次开始前把已有的 `success.log` / `fail.log` 移到 `history/`，再从空文件记录这一次。步骤 6 只统计当前这两个文件。
 
 ### 5.7 HTTPS 与 SSH
 
@@ -343,6 +343,12 @@ cat ~/.ssh/id_rsa.pub
 ssh -T git@旧GitLab主机
 ssh -T git@新GitLab主机
 ```
+
+账号公钥和主机指纹是两回事。`id_rsa.pub` 贴到旧、新 GitLab 的 SSH Keys，只表示这个账号被允许登录。每台 GitLab 还有自己的主机密钥，本机第一次连接时才会把指纹写入 `~/.ssh/known_hosts`。
+
+步骤 4/5 使用 `BatchMode=yes`。指纹不在 `known_hosts` 里时，SSH 不会询问 yes/no，直接报 `Host key verification failed`。旧实例能 clone、新实例一 push 就失败，通常是因为这台机器以前 SSH 登录过旧主机，旧指纹已经在 `known_hosts` 里，新主机名还没有。两边贴同一把账号公钥不能代替 `ssh -T`。
+
+两边的 `ssh -T` 都要在跑迁移的这台机器上执行，看到询问时输入 `yes`，出现欢迎语后再开始步骤 4/5。若提示 `REMOTE HOST IDENTIFICATION HAS CHANGED`，说明该主机重装过，先删掉 `known_hosts` 里对应的旧行，再执行一次 `ssh -T`。
 
 - 密钥口令留空，或先 `ssh-add`，否则后台任务会停在输入口令。
 - 确认能登录后，在 `config.sh` 设置 `GIT_PROTOCOL="ssh"`。

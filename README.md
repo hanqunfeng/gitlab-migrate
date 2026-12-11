@@ -126,8 +126,9 @@ chmod +x gitlab-migrate.sh gitlab-migrate-users.sh scripts/*.sh
     ├── users_created.txt      # 本次新创建的用户名
     ├── users_to_block.txt     # 旧实例为 blocked 的用户（用户步骤 2 生成，步骤 4 处理）
     ├── members_fail.log       # 成员同步失败记录
-    ├── success.log            # push 成功记录
-    ├── fail.log               # push 失败记录
+    ├── success.log            # 本次 push 成功记录（步骤 5 开始前会轮转）
+    ├── fail.log               # 本次 push 失败记录（步骤 5 开始前会轮转）
+    ├── history/               # 上一次及更早的 success-时间戳.log / fail-时间戳.log
     └── {namespace}/{project}.git/  # mirror 裸仓库
 ```
 
@@ -398,7 +399,7 @@ git config --global http.postBuffer 524288000
 
 这是本机 git 的全局设置，只影响之后的 HTTPS clone/push。两种传输方式的差异和各自要注意的地方见「HTTPS 与 SSH」。
 
-步骤 4 已 clone 的本地裸仓库会自动跳过，中断后可继续用同一命令续跑。步骤 5 不会自动跳过已成功项，可按 `success.log` / `fail.log` 自行决定是否复跑。
+步骤 4 已 clone 的本地裸仓库会自动跳过，中断后可继续用同一命令续跑。步骤 5 不会自动跳过已成功项；每次开始前把已有的 `success.log` / `fail.log` 移到 `history/`，再从空文件记录这一次。步骤 6 只统计当前这两个文件。
 
 ## 认证说明
 
@@ -468,6 +469,12 @@ ssh -T git@旧GitLab主机
 ssh -T git@新GitLab主机
 ```
 
+账号公钥和主机指纹是两回事。`id_rsa.pub` 贴到旧、新 GitLab 的 SSH Keys，只表示这个账号被允许登录。每台 GitLab 还有自己的主机密钥，本机第一次连接时才会把指纹写入 `~/.ssh/known_hosts`。
+
+步骤 4/5 使用 `BatchMode=yes`。指纹不在 `known_hosts` 里时，SSH 不会询问 yes/no，直接报 `Host key verification failed`。旧实例能 clone、新实例一 push 就失败，通常是因为这台机器以前 SSH 登录过旧主机，旧指纹已经在 `known_hosts` 里，新主机名还没有。两边贴同一把账号公钥不能代替 `ssh -T`。
+
+两边的 `ssh -T` 都要在跑迁移的这台机器上执行，看到询问时输入 `yes`，出现欢迎语后再开始步骤 4/5。若提示 `REMOTE HOST IDENTIFICATION HAS CHANGED`，说明该主机重装过，先删掉 `known_hosts` 里对应的旧行，再执行一次 `ssh -T`。
+
 - 密钥口令留空，或先 `ssh-add`。设了口令又没放进 agent 时，后台任务会停在输入口令。
 - 确认能登录后，在 `scripts/config.sh` 设置 `GIT_PROTOCOL="ssh"`。未设置时默认 `https`。
 - 并发过高时，新实例的 sshd 可能直接拒绝新连接，同样把 `CONCURRENCY` 调低。
@@ -504,7 +511,7 @@ curl -s --header "PRIVATE-TOKEN: $OLD_TOKEN" \
 | 2 | Group 已存在；`user` namespace 始终跳过；已存在 Group 的可见性不会被本步骤修改 |
 | 3 | Project 已存在（按 `namespace/project` 路径判断）；已存在项目的可见性不会被本步骤修改 |
 | 4 | 本地 `{namespace}/{project}.git/` 目录已存在 |
-| 5 | 无自动跳过，失败项记录在 `fail.log`，可单独重试 |
+| 5 | 无自动跳过已成功项；空仓库（无分支/标签）直接跳过。失败项记录在 `fail.log` |
 | 7 | 已是目标可见性则跳过；找不到资源则告警并继续（幂等） |
 | 用户 2 | 用户已存在（按 username / email 匹配） |
 | 用户 3 | 成员已存在且权限足够则跳过，否则尝试提升 |

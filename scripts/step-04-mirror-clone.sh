@@ -136,7 +136,7 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
 
   if [[ "$clone_rc" -ne 0 ]]; then
     echo "[ERROR] clone 失败：$clone_url" >&2
-    if [[ "$clone_rc" -eq 10 || "$clone_rc" -eq 11 ]]; then
+    if [[ "$clone_rc" -eq 10 || "$clone_rc" -eq 11 || "$clone_rc" -eq 12 ]]; then
       exit 1
     fi
     if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then

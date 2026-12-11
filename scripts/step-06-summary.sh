@@ -3,7 +3,7 @@
 # 步骤 6：输出迁移结果汇总（success / fail 统计）
 #
 # 目标：
-# - 汇总步骤 5 写入的 success.log / fail.log
+# - 汇总步骤 5 本次写入的 success.log / fail.log（上一次的结果在 history/）
 # - 打印成功与失败数量，作为迁移收尾的快速检查
 #
 # 输入文件（位于 WORKDIR，默认 `./gitlab-migration`）：

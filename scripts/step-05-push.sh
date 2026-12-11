@@ -10,8 +10,12 @@
 # - {namespace}/{project}.git/
 #
 # 输出文件（位于 WORKDIR）：
-# - success.log：push 成功的项目列表（每行：`[OK] namespace/project`）
-# - fail.log：push 失败的项目列表（每行：`[FAIL] namespace/project`）
+# - success.log：本次 push 成功的项目列表（每行：`[OK] namespace/project`）
+# - fail.log：本次 push 失败的项目列表（每行：`[FAIL] namespace/project`）
+# - history/success-时间戳.log、history/fail-时间戳.log：开始前挪走的上一次结果
+#
+# 每次执行前若这两个文件非空，会先移入 history/，再从空文件开始写。
+# 步骤 6 只统计当前的 success.log / fail.log。
 #
 # 依赖：
 # - git、find、xargs
@@ -28,8 +32,9 @@
 #
 # 行为与重跑语义：
 # - 本步骤不会自动跳过已成功项目；重复执行会再次对所有裸仓库尝试 push
+# - 没有任何分支/标签的空仓库直接跳过，记入 success.log，不发起 push、不重试
 # - 网络中断会按 GIT_RETRY_TIMES 重试；远端 Out of memory 不重试，记入 fail.log 后继续其他仓库
-# - 建议结合 success.log / fail.log 做复跑策略（例如仅重试失败项）
+# - 建议用本次的 fail.log 决定要不要只重试失败项；上一次的结果在 history/
 #
 # 注意：
 # - push --mirror 会覆盖目标仓库 refs（分支/标签等）；目标项目应为空或确认允许覆盖
@@ -43,6 +48,22 @@ load_config
 init_workdir
 
 echo "[INFO] STEP 5: push to new GitLab (${GIT_PROTOCOL:-https})"
+
+# 上次结果挪到 history/，本次从空文件开始。步骤 6 只统计这一次。
+rotate_push_logs() {
+  local ts f dest
+  ts=$(date +%Y%m%d-%H%M%S)
+  mkdir -p history
+  for f in success.log fail.log; do
+    if [[ -s "$f" ]]; then
+      dest="history/${f%.log}-${ts}.log"
+      mv "$f" "$dest"
+      echo "[INFO] 上次的 $f 已保留为 $dest"
+    fi
+    : > "$f"
+  done
+}
+rotate_push_logs
 
 if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
   echo "[INFO] git transport: ssh（本机 SSH 密钥；按 NEW_GITLAB 主机名替换为 git@主机:路径）"
@@ -80,11 +101,21 @@ push_repo() {
     return 1
   }
 
-  echo "[PUSH] $url"
-
-  # 注意：这里每个 push 任务都会进入对应裸仓库目录执行 git push --mirror。
-  # 因为 xargs 并行运行在“独立的子 bash 进程”中，所以 cd 不会影响主进程。
   cd "$dir"
+
+  # 空仓库没有任何分支/标签。git push --mirror 会失败并打印
+  # “the remote end hung up unexpectedly”，被误判成网络中断后空转重试。
+  # 步骤 3 已经在新实例建好空项目，这里没有可推的提交。
+  local show_rc=0
+  git show-ref --quiet || show_rc=$?
+  if [[ "$show_rc" -eq 1 ]]; then
+    echo "[SKIP] empty $group/$project"
+    echo "[OK] $group/$project" >> ../../success.log
+    cd - > /dev/null
+    return 0
+  fi
+
+  echo "[PUSH] $url"
 
   # GIT_TERMINAL_PROMPT=0：凭据缺失/被拒时直接失败，避免等待交互输入而挂起
   # HTTPS 使用 NEW_TOKEN，日志中不暴露 token；SSH 使用本机密钥
@@ -106,7 +137,7 @@ push_repo() {
     echo "[OK] $group/$project" >> ../../success.log
   else
     echo "[FAIL] $group/$project" >> ../../fail.log
-    if [[ "$push_rc" -ne 10 && "$push_rc" -ne 11 ]]; then
+    if [[ "$push_rc" -ne 10 && "$push_rc" -ne 11 && "$push_rc" -ne 12 ]]; then
       if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
         echo "[HINT] 请确认公钥已加到新 GitLab，且该账号有权限推送 $group/$project。" >&2
       else
@@ -125,6 +156,7 @@ export -f push_repo
 export -f git_transport_url
 export -f git_failure_kind
 export -f git_print_oom_hint
+export -f git_print_hostkey_hint
 export -f git_retry_loop
 export NEW_GITLAB
 export NEW_TOKEN

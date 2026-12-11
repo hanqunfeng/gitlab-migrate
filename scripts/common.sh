@@ -31,8 +31,9 @@
 # - gitlab_fetch_members        拉取 members/members(all) 的分页列表（逐行输出 JSON 对象）
 # - resolve_user_namespace_id   解析目标实例用户 namespace_id（用于创建个人项目）
 # - git_transport_url           按 GIT_PROTOCOL 把 HTTP(S) 仓库地址换成 clone/push 用的地址
-# - git_failure_kind            根据 git 输出区分内存不足 / 网络中断 / 其他失败
+# - git_failure_kind            根据 git 输出区分内存不足 / 主机指纹 / 网络中断 / 其他失败
 # - git_print_oom_hint          打印远端内存不足时的处理说明
+# - git_print_hostkey_hint      打印 SSH 主机指纹未信任时的处理说明
 # - git_retry_loop              执行 git 命令；仅网络中断按次数重试
 #
 
@@ -118,12 +119,14 @@ git_transport_url() {
   printf 'git@%s:%s\n' "$host" "$path"
 }
 
-# 根据 git 的输出判断失败类型：oom / network / other
+# 根据 git 的输出判断失败类型：oom / hostkey / network / other
 # Out of memory 经常连带打出 early EOF，必须先识别内存不足，避免被当成网络中断重试。
 git_failure_kind() {
   local log=$1
   if grep -qiE 'out of memory|malloc failed' "$log"; then
     printf 'oom\n'
+  elif grep -qiE 'host key verification failed|remote host identification has changed' "$log"; then
+    printf 'hostkey\n'
   elif grep -qiE 'curl \(56\)|curl 56|unexpected eof|early EOF|the remote end hung up|RPC failed|Connection reset by peer|Connection timed out|Connection closed by|Broken pipe|ssh_exchange_identification|kex_exchange_identification|transfer closed with outstanding|SSL routines|Could not resolve hostname|Temporary failure in name resolution|Operation timed out|Network is unreachable|No route to host|Connection refused' "$log"; then
     printf 'network\n'
   else
@@ -146,10 +149,24 @@ git_print_oom_hint() {
   echo "[HINT] 内存长期紧张时给这台机器加 swap，然后再重跑当前步骤。" >&2
 }
 
+# Host key verification failed：本机还没信任这台 GitLab 的主机指纹。
+# 账号公钥已经加到网页里也解决不了这个问题。
+git_print_hostkey_hint() {
+  local where="目标 GitLab"
+  if [[ "$1" == "old" ]]; then
+    where="源 GitLab"
+  fi
+  echo "[HINT] 这是 SSH 主机指纹校验失败（Host key verification failed），不是账号公钥没配对。" >&2
+  echo "[HINT] 脚本使用 BatchMode，主机指纹不在本机 ~/.ssh/known_hosts 里时不会询问 yes/no，直接断开。" >&2
+  echo "[HINT] 在跑迁移的这台机器上对${where}执行 ssh -T git@主机名。" >&2
+  echo "[HINT] 出现 Are you sure you want to continue connecting 时输入 yes，看到欢迎语后再重跑当前步骤。" >&2
+  echo "[HINT] 若同时还出现 REMOTE HOST IDENTIFICATION HAS CHANGED，说明该主机重装过，先删掉 known_hosts 里对应的旧行，再执行 ssh -T。" >&2
+}
+
 # 执行一条 git 命令。GIT_RETRY_TIMES 为失败后的重试次数（默认 3），间隔 GIT_RETRY_INTERVAL 秒（默认 15）。
 # 用法: git_retry_loop old|new prepare_fn -- cmd...
 # prepare_fn 在每次尝试前调用，clone 用它删掉残缺目录；不需要时传 :
-# 返回 0 成功；10 内存不足；11 网络重试用尽；1 其他失败
+# 返回 0 成功；10 内存不足；11 网络重试用尽；12 主机指纹未信任；1 其他失败
 git_retry_loop() {
   local side=$1
   local prepare=$2
@@ -191,6 +208,12 @@ git_retry_loop() {
       git_print_oom_hint "$side"
       rm -f "$log"
       return 10
+    fi
+    if [[ "$kind" == "hostkey" ]]; then
+      "$prepare"
+      git_print_hostkey_hint "$side"
+      rm -f "$log"
+      return 12
     fi
     if [[ "$kind" == "network" && "$attempt" -le "$times" ]]; then
       echo "[WARN] 网络中断，${interval} 秒后进行第 ${attempt}/${times} 次重试" >&2
