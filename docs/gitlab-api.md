@@ -247,8 +247,12 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 创建参数（本仓库使用）：
 
 ```
-name=<name>&path=<path>
+name=<name>&path=<path>&visibility=<private|internal|public>
 ```
+
+> 可见性参数：v4 使用字符串 `visibility`；v3 使用数字 `visibility_level`（0=private、10=internal、20=public）。
+> 不传时目标实例会使用自家默认值（新版 GitLab 默认 **private**），这也是迁移后项目全变私有的常见原因。
+> 注意 Group 可见性会限制其下项目：项目可见性不能高于父 Group。
 
 ```bash
 # v4：搜索 Group
@@ -259,20 +263,20 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v4/groups/$GROUP" | jq '{id, name, path, full_path}'
 
-# v4：创建 Group（本仓库步骤 2 同款）
+# v4：创建 Group（本仓库步骤 2 同款；visibility 可省略，省略则用实例默认值）
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
-  --data "name=$GROUP&path=$GROUP" \
+  --data "name=$GROUP&path=$GROUP&visibility=private" \
   "$GITLAB/api/v4/groups" | jq .
 
 # v3：搜索 Group
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v3/groups?search=$GROUP" | jq .
 
-# v3：创建 Group
+# v3：创建 Group（v3 用数字 visibility_level：0=private, 10=internal, 20=public）
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
-  --data "name=$GROUP&path=$GROUP" \
+  --data "name=$GROUP&path=$GROUP&visibility_level=0" \
   "$GITLAB/api/v3/groups" | jq .
 ```
 
@@ -286,10 +290,11 @@ curl -s --request POST \
 创建参数（本仓库使用）：
 
 ```
-name=<project>&namespace_id=<namespace_id>
+name=<project>&namespace_id=<namespace_id>&visibility=<private|internal|public>
 ```
 
 > 创建项目时通过 `namespace_id` 明确指定归属（v3/v4 都支持；本仓库在目标 v4 实例上用它创建 Group 项目和个人项目）。
+> 可见性在 v4 用 `visibility`（字符串），v3 用 `visibility_level`（数字）；不传则沿用目标实例默认值。
 
 ```bash
 # v4：检查项目是否存在（200=存在，404=不存在）
@@ -302,10 +307,10 @@ curl -s -o /dev/null -w "%{http_code}\n" \
 NAMESPACE_ID=$(curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v4/groups/$GROUP" | jq -r '.id')
 
-# 2) 创建项目
+# 2) 创建项目（visibility 可省略，省略则用实例默认值）
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
-  --data "name=$PROJECT&namespace_id=$NAMESPACE_ID" \
+  --data "name=$PROJECT&namespace_id=$NAMESPACE_ID&visibility=private" \
   "$GITLAB/api/v4/projects" | jq .
 
 # v4：在用户个人命名空间下创建 Project
@@ -315,7 +320,7 @@ USER_NAMESPACE_ID=$(curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
-  --data "name=wifitest&namespace_id=$USER_NAMESPACE_ID" \
+  --data "name=wifitest&namespace_id=$USER_NAMESPACE_ID&visibility=private" \
   "$GITLAB/api/v4/projects" | jq .
 
 # v3：检查项目是否存在
@@ -323,10 +328,10 @@ curl -s -o /dev/null -w "%{http_code}\n" \
   --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v3/projects/${ENCODED_PATH}"
 
-# v3：创建 Project
+# v3：创建 Project（v3 用数字 visibility_level：0=private, 10=internal, 20=public）
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
-  --data "name=$PROJECT&namespace_id=$NAMESPACE_ID" \
+  --data "name=$PROJECT&namespace_id=$NAMESPACE_ID&visibility_level=0" \
   "$GITLAB/api/v3/projects" | jq .
 ```
 

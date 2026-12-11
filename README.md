@@ -16,6 +16,7 @@ GitLab [官方升级路径](https://docs.gitlab.com/19.1/update/)要求按版本
 | 仓库数量多、手工操作易出错 | 批量拉取项目列表，**并行 mirror clone / push** |
 | Group 与个人项目结构不同 | 区分 `namespace_kind`，Group 建组、个人项目挂用户命名空间 |
 | 迁移后需恢复访问权限 | 独立用户迁移流程：收集用户 → 创建账号 → 同步成员（可选：恢复 blocked 状态） |
+| 新实例默认把项目建成 private | 步骤 1 采集旧项目 `visibility`，步骤 2/3 创建时对齐；已建资源用步骤 7 回填 |
 | 中途失败难以续跑 | **分步执行**，已完成的 Group / Project / 本地 mirror 自动跳过 |
 | 切换窗口需可控 | 旧实例保持可用，可按项目分批迁移后再统一切流量 |
 
@@ -62,7 +63,12 @@ chmod +x gitlab-migrate.sh gitlab-migrate-users.sh scripts/*.sh
 ./gitlab-migrate.sh 5    # Push
 ./gitlab-migrate.sh 6    # 查看汇总
 
-# 5. 用户迁移（独立入口，按需执行）
+# 5. 可选：把已创建 Group/Project 的可见性回填为旧实例的值
+#    （若此前用旧版脚本创建过项目、当前全是 private，先重跑步骤 1 获取可见性）
+./gitlab-migrate.sh 1
+./gitlab-migrate.sh 7
+
+# 6. 用户迁移（独立入口，按需执行）
 ./gitlab-migrate-users.sh 1    # 收集有项目访问权的用户
 ./gitlab-migrate-users.sh 2    # 在新实例创建本地用户
 ./gitlab-migrate-users.sh 3    # 同步 Group / Project 成员
@@ -90,7 +96,7 @@ chmod +x gitlab-migrate.sh gitlab-migrate-users.sh scripts/*.sh
 
 ```
 .
-├── gitlab-migrate.sh          # 仓库迁移入口（步骤 1-6）
+├── gitlab-migrate.sh          # 仓库迁移入口（步骤 1-6，可选 7）
 ├── gitlab-migrate-users.sh    # 用户迁移入口（步骤 1-4，独立）
 ├── LICENSE
 ├── .gitignore
@@ -105,6 +111,7 @@ chmod +x gitlab-migrate.sh gitlab-migrate-users.sh scripts/*.sh
 │   ├── step-04-mirror-clone.sh
 │   ├── step-05-push.sh
 │   ├── step-06-summary.sh
+│   ├── step-07-sync-visibility.sh  # 可选：回填已创建资源的可见性
 │   ├── user-step-01-fetch-users.sh
 │   ├── user-step-02-create-users.sh
 │   ├── user-step-03-sync-members.sh
@@ -148,6 +155,7 @@ cp scripts/config.example.sh scripts/config.sh
 | `OLD_TOKEN` | 源实例 PAT，需 `read_repository` 或 `api` 权限 |
 | `NEW_TOKEN` | 目标实例 PAT，需 `api` + `write_repository` 权限 |
 | `CONCURRENCY` | 步骤 5 并行 push 数量，默认 `6` |
+| `MIGRATE_VISIBILITY` | 是否对齐旧实例可见性，默认 `true`；设为 `false` 则沿用目标实例默认值 |
 | `OLD_GITLAB_API_VERSION` | 源实例 API 版本，见下表，默认 `v3` |
 | `NEW_GITLAB_API_VERSION` | 目标实例 API 版本，**固定填 `v4`**，默认 `v4` |
 | `INCLUDE_BLOCKED_USERS` | blocked 用户的收集范围：`false`（默认）/ `personal`（仅拥有个人项目的 blocked 用户，推荐）/ `true`（全部），见 [用户迁移流程](#用户迁移流程独立入口) |
@@ -182,7 +190,7 @@ NEW_GITLAB_API_VERSION="v4"
 
 > **安全提示**: `scripts/config.sh` 已加入 `.gitignore`，不会被 git 跟踪。请勿手动将其提交到公开仓库。
 
-## 仓库迁移流程（步骤 1-6）
+## 仓库迁移流程（步骤 1-6，可选步骤 7）
 
 ```
 步骤 1          步骤 2              步骤 3              步骤 4          步骤 5          步骤 6
@@ -194,17 +202,18 @@ NEW_GITLAB_API_VERSION="v4"
 |------|------|------|
 | 1 | `step-01-fetch-projects.sh` | 分页调用 API，生成 `repos.txt`（含 namespace 类型） |
 | 2 | `step-02-create-groups.sh` | 仅为 `group` 命名空间创建 Group；`user` 跳过 |
-| 3 | `step-03-create-projects.sh` | Group 项目建在 Group 下；个人项目建在用户命名空间下 |
+| 3 | `step-03-create-projects.sh` | Group 项目建在 Group 下；个人项目建在用户命名空间下；创建时对齐旧实例可见性 |
 | 4 | `step-04-mirror-clone.sh` | 从旧 GitLab mirror clone 到本地 |
 | 5 | `step-05-push.sh` | 并行 mirror push 到新 GitLab |
 | 6 | `step-06-summary.sh` | 统计成功/失败数量 |
+| 7 | `step-07-sync-visibility.sh` | 可选：把已创建 Group/Project 的可见性回填为旧实例的值（`all` 不包含） |
 
 ### repos.txt 格式
 
 每行一条记录，字段以 `|` 分隔：
 
 ```
-namespace_kind|namespace|project|http_url_to_repo
+namespace_kind|namespace|project|http_url_to_repo|visibility
 ```
 
 | 字段 | 说明 |
@@ -213,14 +222,18 @@ namespace_kind|namespace|project|http_url_to_repo
 | `namespace` | Group 路径或用户名 |
 | `project` | 项目名 |
 | `http_url_to_repo` | HTTP 克隆地址 |
+| `visibility` | 旧实例项目可见性：`private` / `internal` / `public`；旧版 v3 的 `visibility_level` 会自动映射，缺省为空 |
 
 示例：
 
 ```
-group|android|tool|https://gitlab.example.com/android/tool.git
-group|ios|tool-ios|https://gitlab.example.com/ios/tool-ios.git
-user|hanqunfeng|wifitest|https://gitlab.example.com/hanqunfeng/wifitest.git
+group|android|tool|https://gitlab.example.com/android/tool.git|public
+group|ios|tool-ios|https://gitlab.example.com/ios/tool-ios.git|private
+user|hanqunfeng|wifitest|https://gitlab.example.com/hanqunfeng/wifitest.git|internal
 ```
+
+> 旧版 `repos.txt`（只有 4 列）仍可读取；此时创建的资源按 `private` 处理，且步骤 7 会提示先重跑步骤 1。
+> `MIGRATE_VISIBILITY=false` 时忽略该列，沿用目标实例默认可见性。
 
 ### Group 项目 vs 个人项目
 
@@ -328,6 +341,16 @@ INCLUDE_BLOCKED_USERS="personal"   # 只收集拥有个人项目的 blocked 用�
 ./gitlab-migrate.sh 1 2 3        # 组合执行
 ```
 
+### 可见性回填（可选）
+
+```bash
+./gitlab-migrate.sh 1            # 旧 repos.txt 没有 visibility 字段时先重跑步骤 1
+./gitlab-migrate.sh 7            # 交互确认后按旧实例可见性修改已建资源
+FORCE=true ./gitlab-migrate.sh 7 # 跳过确认（脚本化场景）
+```
+
+> 步骤 7 只修改可见性，不会创建/删除资源，也不会改动其他设置。`all` 不包含步骤 7。
+
 ### 用户迁移
 
 ```bash
@@ -401,10 +424,11 @@ curl -s --header "PRIVATE-TOKEN: $OLD_TOKEN" \
 
 | 步骤 | 跳过条件 |
 |------|----------|
-| 2 | Group 已存在；`user` namespace 始终跳过 |
-| 3 | Project 已存在（按 `namespace/project` 路径判断） |
+| 2 | Group 已存在；`user` namespace 始终跳过；已存在 Group 的可见性不会被本步骤修改 |
+| 3 | Project 已存在（按 `namespace/project` 路径判断）；已存在项目的可见性不会被本步骤修改 |
 | 4 | 本地 `{namespace}/{project}.git/` 目录已存在 |
 | 5 | 无自动跳过，失败项记录在 `fail.log`，可单独重试 |
+| 7 | 已是目标可见性则跳过；找不到资源则告警并继续（幂等） |
 | 用户 2 | 用户已存在（按 username / email 匹配） |
 | 用户 3 | 成员已存在且权限足够则跳过，否则尝试提升 |
 | 用户 4 | 新实例上已是 `blocked` 则跳过（幂等） |
@@ -441,6 +465,24 @@ curl -s --header "PRIVATE-TOKEN: $OLD_TOKEN" \
 | `[ERROR]` | 错误 |
 
 ## 常见问题
+
+### 新实例上创建的项目全是 private
+
+**原因**：旧版脚本创建 Group/Project 时没有传 `visibility`，GitLab 会使用实例默认值（新版默认 **private**）；旧版 `repos.txt` 也没有采集可见性。
+
+**处理**：
+
+```bash
+./gitlab-migrate.sh 1    # 重新采集旧实例 visibility（v3 的 visibility_level 会自动映射）
+./gitlab-migrate.sh 7    # 回填已创建 Group/Project 的可见性（交互确认）
+```
+
+注意：
+
+- Group 可见性会限制其下项目，项目不能比父 Group 更开放。步骤 7 的顺序是「先放宽 Group → 再改项目 → 最后收紧 Group」。
+- 若新实例在 **Admin → Settings → Visibility and access controls** 禁用了 `public` / `internal`，API 会返回 400/403，需先放开或保持 private。
+- 旧实例 Group API 未返回可见性时，脚本会按组内项目的最大可见性推断；推断值只用于创建/项目约束，不用于修改已有 Group，避免误降级。
+- 已存在的资源不会被步骤 2/3 自动修改，必须显式执行步骤 7。
 
 ### clone / push 提示输入密码
 

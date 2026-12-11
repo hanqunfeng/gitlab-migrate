@@ -21,6 +21,10 @@
 # - fix_repos_txt               修复 repos.txt 末尾无换行导致 while read 漏行的问题
 # - read_repo_fields            解析 repos.txt 行，输出到 REPO_* 变量（兼容旧格式）
 # - resolve_api_version         读取 OLD_GITLAB_API_VERSION / NEW_GITLAB_API_VERSION
+# - normalize_visibility        统一可见性取值（兼容 v3 数字 visibility_level）
+# - visibility_rank             可见性排序（private < internal < public）
+# - json_visibility             从项目/Group JSON 提取可见性
+# - resolve_old_group_visibility 查询旧实例 Group 可见性（失败时按项目推断）
 # - resolve_token_username      解析 Token 所属用户名（HTTP git 认证需真实用户名）
 # - urlencode                   URL 编码（GitLab API 路径参数必须编码斜杠）
 # - gitlab_curl_json            发起 API 请求并校验 JSON（检测登录页/重定向）
@@ -63,23 +67,125 @@ fix_repos_txt() {
 }
 
 # 解析 repos.txt 一行（兼容旧格式 namespace|project|url）
-# 调用后设置: REPO_KIND REPO_NAMESPACE REPO_PROJECT REPO_URL
+# 调用后设置: REPO_KIND REPO_NAMESPACE REPO_PROJECT REPO_URL REPO_VISIBILITY
+# - 新格式：namespace_kind|namespace|project|http_url_to_repo|visibility
+# - 旧格式缺第 5 列时 REPO_VISIBILITY 为空（调用方按 unknown 处理，不要强行覆盖）
 read_repo_fields() {
   local line=$1
-  local f1="" f2="" f3="" f4=""
+  local f1="" f2="" f3="" f4="" f5=""
 
-  IFS='|' read -r f1 f2 f3 f4 <<< "$line"
+  IFS='|' read -r f1 f2 f3 f4 f5 <<< "$line"
 
   if [[ "$f1" == "group" || "$f1" == "user" ]] && [[ -n "${f4:-}" ]]; then
     REPO_KIND=$f1
     REPO_NAMESPACE=$f2
     REPO_PROJECT=$f3
     REPO_URL=$f4
+    REPO_VISIBILITY=$(normalize_visibility "${f5:-}")
   else
     REPO_KIND="group"
     REPO_NAMESPACE=$f1
     REPO_PROJECT=$f2
     REPO_URL=$f3
+    REPO_VISIBILITY=""
+  fi
+}
+
+# 统一可见性取值：private|internal|public
+# - v4 直接返回字符串
+# - v3 使用数字 visibility_level：0=private, 10=internal, 20=public
+# - 无法识别（含空值）返回空字符串，表示 unknown
+normalize_visibility() {
+  case "${1:-}" in
+    private|internal|public) printf '%s' "$1" ;;
+    0) printf 'private' ;;
+    10) printf 'internal' ;;
+    20) printf 'public' ;;
+    *) printf '' ;;
+  esac
+}
+
+# 可见性排序：数值越大越开放；unknown 返回 -1
+visibility_rank() {
+  case "${1:-}" in
+    private) echo 0 ;;
+    internal) echo 10 ;;
+    public) echo 20 ;;
+    *) echo -1 ;;
+  esac
+}
+
+# 从 GitLab 项目/Group JSON 提取可见性（兼容 v3 visibility_level）
+json_visibility() {
+  local json=$1 vis
+  vis=$(echo "$json" | jq -r '.visibility // empty' 2>/dev/null)
+  [[ -n "$vis" ]] || vis=$(echo "$json" | jq -r '.visibility_level // empty' 2>/dev/null)
+  normalize_visibility "$vis"
+}
+
+# 查询旧实例 Group 的可见性；结果写入全局变量：
+#   OLD_GROUP_VIS_SOURCE = explicit | inferred | none
+#   OLD_GROUP_VIS        = private|internal|public（none 时为空）
+#
+# 说明：
+# - 优先读取旧实例 Group API 返回的 visibility（v4）或 visibility_level（v3）
+# - 旧版 API 不返回该字段时，按“项目可见性不能高于父 Group”推断下限
+#   （组内最宽松的项目可见性即 Group 可见性的下限，可能低估，故标记 inferred）
+# - 调用前需已 cd 到 WORKDIR（会读取 repos.txt）
+resolve_old_group_visibility() {
+  local namespace=$1
+  local api resp vis
+
+  OLD_GROUP_VIS_SOURCE="none"
+  OLD_GROUP_VIS=""
+
+  api=$(resolve_api_version old)
+
+  # 先按 path 直接获取，再退回 search（兼容不同旧版/权限差异）
+  resp=$(curl -s --connect-timeout 10 --max-time 60 \
+    --header "PRIVATE-TOKEN: $OLD_TOKEN" \
+    "$OLD_GITLAB/api/${api}/groups/$(urlencode "$namespace")")
+  if ! echo "$resp" | jq -e . >/dev/null 2>&1; then
+    resp=$(curl -s --connect-timeout 10 --max-time 60 \
+      --header "PRIVATE-TOKEN: $OLD_TOKEN" \
+      "$OLD_GITLAB/api/${api}/groups?search=$(urlencode "$namespace")")
+  fi
+
+  if echo "$resp" | jq -e . >/dev/null 2>&1; then
+    vis=$(echo "$resp" | jq -r --arg p "$namespace" '
+      if type == "array" then
+        ([.[] | select(.path == $p or .full_path == $p)] | first) as $g
+        | if $g == null then empty
+          else ($g.visibility // $g.visibility_level // empty) end
+      else
+        (.visibility // .visibility_level // empty)
+      end
+    ' 2>/dev/null || true)
+    vis=$(normalize_visibility "$vis")
+    if [[ -n "$vis" ]]; then
+      OLD_GROUP_VIS_SOURCE="explicit"
+      OLD_GROUP_VIS=$vis
+      return 0
+    fi
+  fi
+
+  # 推断：取组内最宽松项目的可见性（没有可见性数据时保持 unknown）
+  vis=$(awk -F'|' -v ns="$namespace" '
+    $1 == "group" && $2 == ns && $5 != "" {
+      r = ($5 == "public" ? 20 : ($5 == "internal" ? 10 : 0))
+      if (r > m) m = r
+      seen = 1
+    }
+    END {
+      if (!seen) exit
+      if (m == 20) print "public"
+      else if (m == 10) print "internal"
+      else print "private"
+    }
+  ' repos.txt 2>/dev/null || true)
+  if [[ -n "$vis" ]]; then
+    OLD_GROUP_VIS_SOURCE="inferred"
+    OLD_GROUP_VIS=$vis
   fi
 }
 

@@ -30,7 +30,11 @@
 #
 # 注意：
 # - 本步骤只创建“项目壳”，不会迁移 Issue/MR/Wiki/CI 等元数据
-# - 项目可见性/默认分支等高级设置使用 GitLab 默认值（可迁移完成后按需调整）
+# - 项目可见性：`MIGRATE_VISIBILITY=true`（默认）时按 repos.txt 第 5 列创建
+#   - 第 5 列来自步骤 1 对旧实例 .visibility / .visibility_level 的采集
+#   - 旧 repos.txt 无第 5 列时按 private 创建（避免误判为 public）
+#   - 已存在的项目不会被本步骤修改；需要回填请运行 `./gitlab-migrate.sh 7`
+# - 默认分支等其它高级设置仍使用 GitLab 默认值（可迁移完成后按需调整）
 #
 
 set -euo pipefail
@@ -41,6 +45,7 @@ init_workdir
 fix_repos_txt
 
 NEW_API=$(resolve_api_version new)
+MIGRATE_VISIBILITY=${MIGRATE_VISIBILITY:-true}
 
 echo "[INFO] STEP 3: Creating projects..."
 
@@ -88,15 +93,37 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
     "$NEW_GITLAB/api/${NEW_API}/projects/$(urlencode "$project_path")")
 
   if [[ "$status" == "404" ]]; then
-    curl -s --request POST \
-      --header "PRIVATE-TOKEN: $NEW_TOKEN" \
-      --data "name=$REPO_PROJECT&namespace_id=$namespace_id" \
-      "$NEW_GITLAB/api/${NEW_API}/projects" > /dev/null
+    # 创建时对齐旧实例可见性；repos.txt 缺第 5 列（旧文件）时按 private
+    target_vis=""
+    if [[ "$MIGRATE_VISIBILITY" == "true" ]]; then
+      target_vis="${REPO_VISIBILITY:-private}"
+      if [[ -z "$REPO_VISIBILITY" ]]; then
+        echo "[WARN] repos.txt 缺少可见性字段，按 private 创建: $project_path（建议重跑步骤 1）"
+      else
+        echo "[INFO] visibility: $target_vis"
+      fi
+    else
+      echo "[INFO] MIGRATE_VISIBILITY=false，使用目标实例默认可见性"
+    fi
 
-    echo "$project_path" >> projects_created.txt
-    echo "[CREATED] project: $project_path"
+    data="name=$REPO_PROJECT&namespace_id=$namespace_id"
+    [[ -n "$target_vis" ]] && data="$data&visibility=$target_vis"
+
+    resp=$(curl -s --request POST \
+      --header "PRIVATE-TOKEN: $NEW_TOKEN" \
+      --data "$data" \
+      "$NEW_GITLAB/api/${NEW_API}/projects")
+
+    if echo "$resp" | jq -e '.id? != null' >/dev/null 2>&1; then
+      echo "$project_path" >> projects_created.txt
+      echo "[CREATED] project: $project_path (visibility=${target_vis:-default})"
+    else
+      msg=$(echo "$resp" | jq -r '.message // .error // .' 2>/dev/null | head -n 1 || true)
+      echo "[ERROR] create project failed: $project_path -> ${msg:-$resp}"
+      echo "[HINT] 若为 400/403，请检查新实例是否禁用了 public/internal 可见性"
+    fi
   elif [[ "$status" == "200" ]]; then
-    echo "[SKIP] project exists: $project_path"
+    echo "[SKIP] project exists: $project_path（如需对齐可见性，运行 ./gitlab-migrate.sh 7）"
   else
     echo "[ERROR] check failed for $project_path (HTTP $status)"
   fi

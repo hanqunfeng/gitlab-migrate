@@ -10,11 +10,15 @@
 # - repos.txt
 #
 # repos.txt 行格式：
-# - namespace_kind|namespace|project|http_url_to_repo
+# - namespace_kind|namespace|project|http_url_to_repo|visibility
 #   - namespace_kind：`group`（Group 下项目）或 `user`（个人项目）
 #   - namespace：Group path 或 username
 #   - project：项目 path（不含 namespace）
 #   - http_url_to_repo：HTTP 克隆地址（步骤 4 会用它进行 mirror clone）
+#   - visibility：`private` / `internal` / `public`
+#     - v4 取项目 `.visibility`
+#     - v3 取 `.visibility_level` 并映射（0=private, 10=internal, 20=public）
+#     - 旧实例未返回时记为空，后续创建按 private 处理，避免误判
 #
 # 依赖：
 # - curl、jq
@@ -76,7 +80,17 @@ while true; do
       elif ($ns.owner_id == null) then "group"
       else "user" end
     ) as $kind |
-    "\($kind)|\($ns.path)|\(.path)|\(.http_url_to_repo)"
+    (
+      # v4: .visibility 字符串；v3: .visibility_level 数字
+      # 两者都没有时输出空串（保持 unknown，不能用默认值覆盖推断结果）
+      .visibility
+      // (if .visibility_level == 0 then "private"
+          elif .visibility_level == 10 then "internal"
+          elif .visibility_level == 20 then "public"
+          else empty end)
+      // ""
+    ) as $vis |
+    "\($kind)|\($ns.path)|\(.path)|\(.http_url_to_repo)|\($vis)"
   ' >> repos.txt
 
   page=$((page + 1))
