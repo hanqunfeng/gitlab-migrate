@@ -18,9 +18,11 @@
 #
 # 认证方式：
 # - 使用 `OLD_TOKEN` 通过 GitLab 的 HTTP Basic 方式鉴权
-# - 用户名必须用 **Token 所属用户的真实 username**（脚本通过 `GET /user` 自动解析）
-#   注意：`oauth2` 只适用于 OAuth access token，对 Private Token / PAT 会被旧版实例拒绝
-# - 脚本不会在日志中输出 token
+# - 用户名默认取 **Token 所属用户的真实 username**（脚本通过 `GET /user` 自动解析）
+#   也可用 config.sh 的 OLD_GIT_USER / OLD_GIT_PASSWORD 覆盖
+# - 注意：PAT 走 HTTP git 需要 GitLab >= 8.11；更老的实例须用 OLD_GIT_PASSWORD
+#   （账号密码，或 OLD_GIT_USER=oauth2 + OAuth access token）
+# - 脚本不会在日志中输出 token/密码
 #
 # 行为与重跑语义：
 # - 若本地目标目录已存在则 [SKIP] 并跳过；可安全重跑（断点续传）
@@ -40,15 +42,52 @@ fix_repos_txt
 
 echo "[INFO] STEP 4: mirror clone"
 
-# HTTP git 的 Basic 认证用户名必须是 Token 所属用户的真实 username；
-# 用 oauth2 占位符会被旧版 GitLab 拒绝（Authentication failed）。
-OLD_GIT_USER=$(resolve_token_username old) || true
-if [[ -z "${OLD_GIT_USER:-}" ]]; then
+# git HTTP 认证凭据：
+# - 用户名：优先 OLD_GIT_USER，否则用 OLD_TOKEN 所属用户的真实 username
+#   （Basic 认证不接受 oauth2 作为 PAT 用户名；oauth2 仅适用于 OAuth access token）
+# - 密码：优先 OLD_GIT_PASSWORD（账号密码 / OAuth token）；否则用 OLD_TOKEN
+#   若 OLD_TOKEN 其实是旧版 private_token（只能调 API，不能用于 git），会提示输入登录密码
+if [[ -n "${OLD_GIT_USER:-}" ]]; then
+  OLD_AUTH_USER="$OLD_GIT_USER"
+else
+  OLD_AUTH_USER=$(resolve_token_username old) || true
+fi
+if [[ -z "${OLD_AUTH_USER:-}" ]]; then
   echo "[ERROR] 无法通过 API 解析 OLD_TOKEN 所属用户名：${OLD_GITLAB}/api/$(resolve_api_version old)/user" >&2
   echo "[ERROR] 请确认 OLD_TOKEN 有效、API 版本正确（OLD_GITLAB_API_VERSION）且账号可访问 /user" >&2
+  echo "[ERROR] 也可以在 config.sh 中直接设置 OLD_GIT_USER" >&2
   exit 1
 fi
-echo "[INFO] git HTTP auth user: ${OLD_GIT_USER}"
+
+if [[ -n "${OLD_GIT_PASSWORD:-}" ]]; then
+  OLD_AUTH_PASS="$OLD_GIT_PASSWORD"
+  echo "[INFO] git HTTP auth user: ${OLD_AUTH_USER} (password from OLD_GIT_PASSWORD)"
+elif token_is_legacy_private_token old; then
+  # OLD_TOKEN 是旧版 private_token：API 能用，但 git clone 不接受它。
+  # 旧实例的 git HTTP 只认「账号密码 / OAuth access token / 真正的 PAT(>=8.11)」。
+  echo "[INFO] OLD_TOKEN 是旧版 private_token，仅能用于 API；git clone 需要账号密码。"
+  if [[ -t 0 ]]; then
+    if ! read -r -s -p "[INPUT] ${OLD_AUTH_USER} 的 GitLab 登录密码: " OLD_AUTH_PASS; then
+      echo "" >&2
+      echo "[ERROR] 未读取到密码，已取消。" >&2
+      exit 1
+    fi
+    echo ""
+    if [[ -z "$OLD_AUTH_PASS" ]]; then
+      echo "[ERROR] 未输入密码，已取消。" >&2
+      exit 1
+    fi
+    echo "[INFO] git HTTP auth user: ${OLD_AUTH_USER} (interactive password)"
+  else
+    echo "[ERROR] 非交互环境且未提供 OLD_GIT_PASSWORD，无法进行 git clone。" >&2
+    echo "[ERROR] 请在 scripts/config.sh 设置 OLD_GIT_PASSWORD=<GitLab 登录密码> 后重试；" >&2
+    echo "[ERROR] 或改用 SSH，详见 README「认证说明」。" >&2
+    exit 1
+  fi
+else
+  OLD_AUTH_PASS="$OLD_TOKEN"
+  echo "[INFO] git HTTP auth user: ${OLD_AUTH_USER} (password = OLD_TOKEN)"
+fi
 
 while IFS= read -r line || [[ -n "${line:-}" ]]; do
   [[ -z "${line:-}" ]] && continue
@@ -64,10 +103,17 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
 
   echo "[CLONE] $REPO_URL"
 
-  # 使用 OLD_TOKEN 认证；用户名取 Token 所属用户（见上方 OLD_GIT_USER）
   # GIT_TERMINAL_PROMPT=0 禁止交互式输入：凭据缺失/被拒时直接报错，避免卡在密码输入
-  GIT_TERMINAL_PROMPT=0 \
-    git -c "credential.helper=!f() { echo \"username=${OLD_GIT_USER}\"; echo \"password=${OLD_TOKEN}\"; }; f" \
-    clone --mirror "$REPO_URL" "$dir"
+  # 凭据通过环境变量传给 helper，避免密码出现在 argv（ps 可见）或因特殊字符破坏引号
+  if ! GIT_AUTH_USER="$OLD_AUTH_USER" GIT_AUTH_PASS="$OLD_AUTH_PASS" GIT_TERMINAL_PROMPT=0 \
+    git -c 'credential.helper=!f() { echo "username=$GIT_AUTH_USER"; echo "password=$GIT_AUTH_PASS"; }; f' \
+    clone --mirror "$REPO_URL" "$dir"; then
+    # clone 失败时 git 可能留下不完整目录；清掉以免下次被 [SKIP] 误判
+    rm -rf -- "$dir"
+    echo "[ERROR] clone 失败：$REPO_URL" >&2
+    echo "[HINT] 请确认密码/OAuth token 正确，且该账号有权限读取此仓库。" >&2
+    echo "[HINT] 也可改用 SSH 克隆。详见 README「认证说明」。" >&2
+    exit 1
+  fi
 
 done < repos.txt

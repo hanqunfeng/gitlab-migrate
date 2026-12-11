@@ -345,21 +345,42 @@ INCLUDE_BLOCKED_USERS="personal"   # 只收集拥有个人项目的 blocked 用�
 
 ## 认证说明
 
-Git 操作（clone / push）通过 Personal Access Token 认证，无需手动输入密码：
+### API 与 git 是两套凭据
 
-- **用户名**：Token 所属用户的真实 `username`（步骤 4/5 会通过 `GET /user` 自动解析）
-- **密码**：对应的 `OLD_TOKEN` 或 `NEW_TOKEN`
+- **`OLD_TOKEN` / `NEW_TOKEN`** 用于 **API** 调用（`PRIVATE-TOKEN` 头）。
+- **git clone / push** 走 HTTP Basic 认证，用户名/密码的合法组合取决于实例版本。
 
-> `oauth2` 只适用于 **OAuth access token**。对 Private Token / PAT，旧版 GitLab（如 8.x）会校验「token 所属用户 == 登录用户名」，用 `oauth2` 会直接 `Authentication failed`。现代 v4（9.0+）虽然忽略 Basic 用户名、只用 token 校验，但脚本仍统一传真实用户名。
+> **关键区别**：旧版 GitLab 的 `private_token`（`GET /user` 里返回的那个）只能用于 API，**不能用于 git**。它和 Personal Access Token 不是一回事，git 认证只认后者。
+
+脚本会通过 `GET /user` 判断 `OLD_TOKEN` 是否就是 `private_token`。若是，交互运行时会提示输入登录密码；非交互环境则要求配置 `OLD_GIT_PASSWORD`。
+
+git HTTP 可接受的凭据：
+
+| 方式 | 用户名 | 密码 | 适用版本 |
+|------|--------|------|----------|
+| 账号密码 | GitLab 用户名 | 登录密码 | 所有版本（旧实例推荐） |
+| OAuth access token | `oauth2` | OAuth token | 支持 OAuth 的版本 |
+| Personal Access Token | Token 所属用户 | PAT | GitLab >= 8.11 |
+| SSH | — | — | 所有版本 |
+
+推荐做法（旧实例）：在 `scripts/config.sh` 里设置
+
+```bash
+OLD_GIT_USER="hanqunfeng"
+OLD_GIT_PASSWORD="your-login-password"
+```
+
+或者直接交互运行 `./gitlab-migrate.sh 4`，脚本检测到 `private_token` 后会提示输入密码（密码不落盘）。
 
 手动测试 clone 示例：
 
 ```bash
-OLD_TOKEN="your_old_token"
-GIT_USER="your_username"          # Token 所属用户，可用 curl .../api/v3/user 查看
+GIT_USER="hanqunfeng"
+GIT_PASS="your-login-password"    # 账号密码；或 OLD_GIT_USER=oauth2 + OAuth token
 repo="https://gitlab.example.com/group/project.git"
 
-git -c "credential.helper=!f() { echo \"username=${GIT_USER}\"; echo \"password=${OLD_TOKEN}\"; }; f" \
+GIT_TERMINAL_PROMPT=0 \
+git -c "credential.helper=!f() { echo \"username=${GIT_USER}\"; echo \"password=${GIT_PASS}\"; }; f" \
   clone --mirror "$repo" /tmp/project-test.git
 ```
 

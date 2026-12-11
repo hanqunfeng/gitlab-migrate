@@ -37,6 +37,25 @@ OLD_TOKEN="your_old_token"
 NEW_TOKEN="your_new_token"
 
 # ---------------------------------------------------------------------------
+# 旧实例 git HTTP 认证（可选）
+#
+# 注意：GitLab 的 API token 与 git 认证是两套机制。
+#       OLD_TOKEN 若是旧版 private_token（GET /user 返回的那个），只能用于 API，
+#       不能用于 git clone；git 需要「账号密码 / OAuth token / 真正的 PAT(>=8.11)」。
+#
+# 可用组合：
+#   1. 账号密码：OLD_GIT_USER=<username>, OLD_GIT_PASSWORD=<登录密码>
+#   2. OAuth access token：OLD_GIT_USER="oauth2", OLD_GIT_PASSWORD=<oauth token>
+#   3. 真正的 PAT（GitLab >= 8.11）：两项留空，脚本用「OLD_TOKEN 所属用户 + OLD_TOKEN」
+#
+# 两项留空时：脚本会检测 OLD_TOKEN 是否为 private_token；若是且当前为交互终端，
+# 会提示输入登录密码（不落盘）；非交互环境则直接报错。
+# 注意：OLD_GIT_PASSWORD 会以明文保存在本文件（已被 .gitignore 忽略，建议 chmod 600）。
+# ---------------------------------------------------------------------------
+OLD_GIT_USER=""       # 留空 = 自动解析 OLD_TOKEN 所属用户
+OLD_GIT_PASSWORD=""   # 留空 = 用 OLD_TOKEN 作为密码（仅真正的 PAT 可用）
+
+# ---------------------------------------------------------------------------
 # 运行参数
 # ---------------------------------------------------------------------------
 WORKDIR="./gitlab-migration"  # 工作目录（存放 repos.txt、镜像仓库、日志等）

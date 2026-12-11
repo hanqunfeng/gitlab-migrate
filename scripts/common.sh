@@ -177,6 +177,29 @@ resolve_token_username() {
   echo "$resp" | jq -r '.username // empty'
 }
 
+# 判断 token 是否为“旧版 private_token”（不是 Personal Access Token）。
+# - 旧版 GitLab 的 `GET /user` 会返回当前用户的 private_token 字段；
+# - private_token 只能用于 API，**不能**用于 HTTP git 认证；
+# - 新版 GitLab 不再暴露该字段，因此返回 false。
+# 用法: token_is_legacy_private_token old|new   （是 private_token 时返回 0）
+token_is_legacy_private_token() {
+  local which=${1:-old}
+  local gitlab_url token api_ver resp private_token
+
+  if [[ "$which" == "old" ]]; then
+    gitlab_url=$OLD_GITLAB
+    token=$OLD_TOKEN
+  else
+    gitlab_url=$NEW_GITLAB
+    token=$NEW_TOKEN
+  fi
+  api_ver=$(resolve_api_version "$which")
+
+  resp=$(gitlab_curl_json "$gitlab_url" "$token" "$api_ver" "/user") || return 1
+  private_token=$(echo "$resp" | jq -r '.private_token // empty')
+  [[ -n "$private_token" && "$private_token" == "$token" ]]
+}
+
 # 带 Token 的 API 请求；若返回 HTML 登录页则报错（常见于路径未编码或 API 版本错误）
 gitlab_curl_json() {
   local gitlab_url=$1
