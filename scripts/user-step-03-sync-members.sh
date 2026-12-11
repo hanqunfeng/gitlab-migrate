@@ -42,6 +42,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "用户步骤 3"
 fix_repos_txt
 
 OLD_API=$(resolve_api_version old)
@@ -199,4 +200,7 @@ fail_count=0
 echo "[INFO] Member sync done. failures: $fail_count"
 if [[ "$fail_count" -gt 0 ]]; then
   echo "[INFO] See members_fail.log for details"
+  mark_step_failed "成员同步失败 ${fail_count} 个，详见 members_fail.log"
+else
+  set_step_note "成员同步失败 0 个"
 fi

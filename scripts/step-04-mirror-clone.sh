@@ -41,6 +41,7 @@ source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
 fix_repos_txt
+begin_step "步骤 4"
 
 echo "[INFO] STEP 4: mirror clone (${GIT_PROTOCOL:-https})"
 

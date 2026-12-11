@@ -42,6 +42,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "步骤 1"
 
 OLD_API=$(resolve_api_version old)
 
@@ -102,3 +103,4 @@ echo "[INFO] Total repos: $(wc -l < repos.txt | tr -d ' ')"
 group_count=$(grep -c '^group|' repos.txt 2>/dev/null || echo 0)
 user_count=$(grep -c '^user|' repos.txt 2>/dev/null || echo 0)
 echo "[INFO] group namespace: $group_count, user namespace: $user_count"
+set_step_note "项目 $(wc -l < repos.txt | tr -d ' ') 个（group ${group_count}，user ${user_count}）"

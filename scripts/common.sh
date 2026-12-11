@@ -18,6 +18,9 @@
 # 常用函数速览：
 # - load_config                 加载 scripts/config.sh（不存在则提示复制模板）
 # - init_workdir                创建并进入 WORKDIR
+# - begin_step                   登记步骤名，退出时打印完成或失败
+# - set_step_note                结束语中附加一行说明（成功时）
+# - mark_step_failed             正常退出也标记为未全部成功，并可附加说明
 # - fix_repos_txt               修复 repos.txt 末尾无换行导致 while read 漏行的问题
 # - read_repo_fields            解析 repos.txt 行，输出到 REPO_* 变量（兼容旧格式）
 # - resolve_api_version         读取 OLD_GITLAB_API_VERSION / NEW_GITLAB_API_VERSION
@@ -61,6 +64,42 @@ load_config() {
 init_workdir() {
   mkdir -p "$PROJECT_ROOT/$WORKDIR"
   cd "$PROJECT_ROOT/$WORKDIR"
+}
+
+# 登记当前步骤。脚本任意退出（含 exit 1）时打印一次结束横幅。
+# 硬失败（退出码非 0）或调用过 mark_step_failed 时，横幅为未全部成功。
+# 退出码保持原值，避免打断 ./gitlab-migrate.sh 4 5 6 这类串联。
+begin_step() {
+  STEP_END_LABEL=$1
+  STEP_END_NOTE=""
+  STEP_END_FAILED=0
+  trap 'print_step_end' EXIT
+}
+
+set_step_note() {
+  STEP_END_NOTE=$1
+}
+
+mark_step_failed() {
+  STEP_END_FAILED=1
+  [[ -n "${1:-}" ]] && STEP_END_NOTE=$1
+}
+
+print_step_end() {
+  local rc=$?
+  trap - EXIT
+  echo ""
+  echo "========================================"
+  if [[ "$rc" -ne 0 || "${STEP_END_FAILED:-0}" -eq 1 ]]; then
+    echo "[FAIL] ${STEP_END_LABEL:-步骤} 结束，未全部成功"
+  else
+    echo "[DONE] ${STEP_END_LABEL:-步骤} 完成"
+  fi
+  if [[ -n "${STEP_END_NOTE:-}" ]]; then
+    echo "$STEP_END_NOTE"
+  fi
+  echo "========================================"
+  exit "$rc"
 }
 
 # repos.txt 最后一行若无换行符，bash 的 while read 会跳过该行。

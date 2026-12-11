@@ -29,11 +29,13 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "用户步骤 4"
 
 NEW_API=$(resolve_api_version new)
 
 if [[ ! -s users_to_block.txt ]]; then
   echo "[INFO] USER STEP 4: users_to_block.txt 不存在或为空，无需处理"
+  set_step_note "无需处理"
   exit 0
 fi
 
@@ -83,3 +85,8 @@ while IFS='|' read -r old_id new_id username state || [[ -n "${old_id:-}" ]]; do
 done < users_to_block.txt
 
 echo "[INFO] Blocked: $blocked_count, already blocked: $skipped_count, failed: $failed"
+if [[ "$failed" -gt 0 ]]; then
+  mark_step_failed "重新 block ${blocked_count}，已是 blocked ${skipped_count}，失败 ${failed}"
+else
+  set_step_note "重新 block ${blocked_count}，已是 blocked ${skipped_count}，失败 ${failed}"
+fi

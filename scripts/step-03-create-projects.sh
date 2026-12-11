@@ -42,12 +42,15 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "步骤 3"
 fix_repos_txt
 
 NEW_API=$(resolve_api_version new)
 MIGRATE_VISIBILITY=${MIGRATE_VISIBILITY:-true}
 
 echo "[INFO] STEP 3: Creating projects..."
+failed=0
+skipped_user=0
 
 > projects_skipped_user.txt
 
@@ -70,6 +73,7 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
       echo "[SKIP] user not found on new GitLab: $REPO_NAMESPACE (先执行 ./gitlab-migrate-users.sh 2)"
       echo "[HINT] 若该用户旧实例为 blocked，需在 config.sh 设置 INCLUDE_BLOCKED_USERS=personal（或 true）后重跑 user 步骤 1/2"
       echo "$project_path|$REPO_NAMESPACE" >> projects_skipped_user.txt
+      skipped_user=$((skipped_user + 1))
       continue
     fi
   else
@@ -80,6 +84,7 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
 
     if [[ -z "$namespace_id" ]]; then
       echo "[ERROR] group not found: $REPO_NAMESPACE"
+      failed=$((failed + 1))
       continue
     fi
   fi
@@ -121,11 +126,13 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
       msg=$(echo "$resp" | jq -c 'if .message then .message elif .error then .error else . end' 2>/dev/null | head -n 1 || true)
       echo "[ERROR] create project failed: $project_path -> ${msg:-$resp}"
       echo "[HINT] 若为 400/403，请检查新实例是否禁用了 public/internal 可见性"
+      failed=$((failed + 1))
     fi
   elif [[ "$status" == "200" ]]; then
     echo "[SKIP] project exists: $project_path（如需对齐可见性，运行 ./gitlab-migrate.sh 7）"
   else
     echo "[ERROR] check failed for $project_path (HTTP $status)"
+    failed=$((failed + 1))
   fi
 
 done < repos.txt
@@ -133,4 +140,11 @@ done < repos.txt
 if [[ -s projects_skipped_user.txt ]]; then
   echo "[WARN] 个人项目因用户未创建而跳过，见 projects_skipped_user.txt"
   echo "[WARN] 创建用户后重新执行: ./gitlab-migrate.sh 3"
+fi
+
+note=""
+[[ "$failed" -gt 0 ]] && note="创建或检查失败 ${failed} 个"
+[[ "$skipped_user" -gt 0 ]] && note="${note:+${note}；}因用户不存在跳过 ${skipped_user} 个个人项目"
+if [[ "$failed" -gt 0 || "$skipped_user" -gt 0 ]]; then
+  mark_step_failed "$note"
 fi

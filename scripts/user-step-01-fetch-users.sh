@@ -50,6 +50,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "用户步骤 1"
 fix_repos_txt
 
 OLD_API=$(resolve_api_version old)
@@ -290,6 +291,7 @@ done < repos.txt
 if [[ $(count_seen_users) -eq 0 ]]; then
   echo "[WARN] 未找到任何项目成员"
   > users.txt
+  set_step_note "未找到任何项目成员"
   exit 0
 fi
 
@@ -371,3 +373,4 @@ if [[ "$blocked_included" -gt 0 ]]; then
   echo "[WARN] 其中 $blocked_included 个用户旧状态为 blocked（步骤 2 会创建并记录到 users_to_block.txt）"
 fi
 echo "[INFO] Output: users.txt ($(wc -l < users.txt | tr -d ' ') lines)"
+set_step_note "收集 ${fetched} 个用户（跳过 ${skipped}）"

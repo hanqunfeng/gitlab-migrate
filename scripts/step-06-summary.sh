@@ -26,6 +26,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "步骤 6"
 
 success_count=0
 fail_count=0
@@ -37,3 +38,9 @@ echo "MIGRATION DONE"
 echo "Success: $success_count"
 echo "Failed : $fail_count"
 echo "======================"
+
+if [[ "$fail_count" -gt 0 ]]; then
+  mark_step_failed "成功 ${success_count}，失败 ${fail_count}。详见 fail.log"
+else
+  set_step_note "成功 ${success_count}，失败 ${fail_count}"
+fi

@@ -34,6 +34,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "步骤 7"
 fix_repos_txt
 
 NEW_API=$(resolve_api_version new)
@@ -41,6 +42,7 @@ MIGRATE_VISIBILITY=${MIGRATE_VISIBILITY:-true}
 
 if [[ "$MIGRATE_VISIBILITY" != "true" ]]; then
   echo "[INFO] MIGRATE_VISIBILITY=false，跳过可见性回填"
+  set_step_note "已跳过（MIGRATE_VISIBILITY=false）"
   exit 0
 fi
 
@@ -60,7 +62,7 @@ force=${FORCE:-false}
 
 require_force_or_confirm \
   "即将按旧实例可见性修改新实例上已创建的 Group / Project（可能变为 public/internal）。是否继续？" \
-  "$force" || exit 0
+  "$force" || { set_step_note "已取消，未修改可见性"; exit 0; }
 
 # 更新单个资源的可见性；失败只告警，不中断整体回填
 update_visibility() {
@@ -83,6 +85,7 @@ update_visibility() {
   # 用 -c 输出单行 JSON：.message 可能是对象（例如 visibility 校验错误）
   msg=$(echo "$resp" | jq -c 'if .message then .message elif .error then .error else . end' 2>/dev/null | head -n 1 || true)
   echo "[WARN] 更新失败: $label -> $vis (${msg:-$resp})"
+  VIS_FAIL_COUNT=$(( ${VIS_FAIL_COUNT:-0} + 1 ))
   if [[ "$kind" == "projects" ]]; then
     echo "[HINT] 项目可见性不能高于父 Group；若报错与 group visibility 有关，请先放宽对应 Group"
   fi
@@ -212,4 +215,6 @@ if [[ ${#group_deferred[@]} -gt 0 ]]; then
   done
 fi
 
-echo "[INFO] STEP 7 done: visibility sync finished"
+if [[ "${VIS_FAIL_COUNT:-0}" -gt 0 ]]; then
+  mark_step_failed "可见性更新失败 ${VIS_FAIL_COUNT} 个"
+fi

@@ -46,6 +46,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "步骤 5"
 
 echo "[INFO] STEP 5: push to new GitLab (${GIT_PROTOCOL:-https})"
 
@@ -165,6 +166,17 @@ export GIT_PROTOCOL
 export GIT_RETRY_TIMES
 export GIT_RETRY_INTERVAL
 
-find . -type d -name "*.git" | xargs -n 1 -P $CONCURRENCY bash -c '
+xargs_rc=0
+find . -type d -name "*.git" | xargs -n 1 -P "$CONCURRENCY" bash -c '
   push_repo "$0"
-'
+' || xargs_rc=$?
+
+ok_count=$(grep -c '^\[OK\]' success.log 2>/dev/null || true)
+fail_count=$(grep -c '^\[FAIL\]' fail.log 2>/dev/null || true)
+note="成功 ${ok_count}，失败 ${fail_count}"
+if [[ "$fail_count" -gt 0 || "$xargs_rc" -ne 0 ]]; then
+  mark_step_failed "${note}。详见 fail.log"
+  [[ "$xargs_rc" -ne 0 ]] && exit "$xargs_rc"
+else
+  set_step_note "$note"
+fi

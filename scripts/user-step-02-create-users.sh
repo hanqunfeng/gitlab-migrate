@@ -48,6 +48,7 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "用户步骤 2"
 
 NEW_API=$(resolve_api_version new)
 
@@ -280,4 +281,10 @@ echo "[INFO] Output: users_mapped.txt ($(wc -l < users_mapped.txt | tr -d ' ') l
 if [[ -s users_to_block.txt ]]; then
   echo "[WARN] users_to_block.txt: $(wc -l < users_to_block.txt | tr -d ' ') 个用户在新实例创建时旧状态为 blocked"
   echo "[WARN] 请在项目迁移（./gitlab-migrate.sh 3 4 5）完成后再执行: ./gitlab-migrate-users.sh 4"
+fi
+
+if [[ "$failed" -gt 0 ]]; then
+  mark_step_failed "新建 ${created}，已存在 ${mapped}，失败 ${failed}"
+else
+  set_step_note "新建 ${created}，已存在 ${mapped}，失败 ${failed}"
 fi

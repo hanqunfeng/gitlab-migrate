@@ -35,12 +35,14 @@ set -euo pipefail
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 load_config
 init_workdir
+begin_step "步骤 2"
 fix_repos_txt
 
 NEW_API=$(resolve_api_version new)
 MIGRATE_VISIBILITY=${MIGRATE_VISIBILITY:-true}
 
 echo "[INFO] STEP 2: Creating groups (skip user namespaces)..."
+failed=0
 
 declare -A processed_groups
 
@@ -103,6 +105,11 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
     msg=$(echo "$resp" | jq -c 'if .message then .message elif .error then .error else . end' 2>/dev/null | head -n 1 || true)
     echo "[ERROR] create group failed: $REPO_NAMESPACE -> ${msg:-$resp}"
     echo "[HINT] 若为 400/403，请检查新实例是否禁用了 public/internal 可见性"
+    failed=$((failed + 1))
   fi
 
 done < repos.txt
+
+if [[ "$failed" -gt 0 ]]; then
+  mark_step_failed "创建失败 ${failed} 个 Group"
+fi
