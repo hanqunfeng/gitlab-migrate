@@ -13,6 +13,8 @@
 # 行为：
 # - 只修改可见性，不动其它任何设置
 # - Phase 1：放宽 Group 可见性（private -> internal/public），必须先于项目
+#   - 旧 API 返回的显式可见性：放宽/收紧都执行（收紧延后到 Phase 3）
+#   - 从项目推断的可见性：只用于放宽，不用于收紧（避免把 public 组误降为 private）
 # - Phase 2：逐个项目设置可见性（受父 Group 目标可见性约束，超出时按 Group 收紧并告警）
 # - Phase 3：收紧 Group 可见性（public/internal -> private），放在项目之后
 # - 已是目标值则跳过（幂等）；找不到资源则告警并继续
@@ -78,8 +80,12 @@ update_visibility() {
     return 0
   fi
 
-  msg=$(echo "$resp" | jq -r '.message // .error // .' 2>/dev/null | head -n 1 || true)
+  # 用 -c 输出单行 JSON：.message 可能是对象（例如 visibility 校验错误）
+  msg=$(echo "$resp" | jq -c 'if .message then .message elif .error then .error else . end' 2>/dev/null | head -n 1 || true)
   echo "[WARN] 更新失败: $label -> $vis (${msg:-$resp})"
+  if [[ "$kind" == "projects" ]]; then
+    echo "[HINT] 项目可见性不能高于父 Group；若报错与 group visibility 有关，请先放宽对应 Group"
+  fi
   echo "[HINT] 若为 400/403，请检查新实例是否禁用了 public/internal 可见性"
   return 1
 }
@@ -109,7 +115,7 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
     continue
   fi
   if [[ "$OLD_GROUP_VIS_SOURCE" == "inferred" ]]; then
-    echo "[WARN] 旧实例未返回 group 可见性，推断为 $OLD_GROUP_VIS（仅用于项目约束，不修改 group）: $ns"
+    echo "[WARN] 旧实例未返回 group 可见性，推断为 $OLD_GROUP_VIS（仅用于放宽，不用于收紧）: $ns"
   fi
 
   gjson=$(gitlab_curl_json "$NEW_GITLAB" "$NEW_TOKEN" "$NEW_API" \
@@ -129,21 +135,23 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
   group_id["$ns"]=$gid
   group_target["$ns"]=$OLD_GROUP_VIS
 
-  # 推断值不用于修改已有 Group，避免把“public 组 + 全私有项目”误降为 private
-  if [[ "$OLD_GROUP_VIS_SOURCE" != "explicit" ]]; then
-    continue
-  fi
-
   rank_target=$(visibility_rank "$OLD_GROUP_VIS")
   rank_current=$(visibility_rank "$current")
 
   if [[ "$rank_target" -eq "$rank_current" ]]; then
     echo "[SKIP] group visibility already $current: $ns"
   elif [[ "$rank_target" -gt "$rank_current" ]]; then
+    # 放宽：显式值或推断值都执行（推断值是下限，放宽后不会超过旧 Group）
+    if [[ "$OLD_GROUP_VIS_SOURCE" == "inferred" ]]; then
+      echo "[INFO] 按推断值放宽 group 可见性: $ns $current -> $OLD_GROUP_VIS"
+    fi
     update_visibility groups "$gid" "$OLD_GROUP_VIS" "group $ns" || true
-  else
+  elif [[ "$OLD_GROUP_VIS_SOURCE" == "explicit" ]]; then
     echo "[INFO] 延后收紧 group 可见性（先改项目）: $ns $current -> $OLD_GROUP_VIS"
     group_deferred["$ns"]=1
+  else
+    # 推断值低于当前 Group 可见性：可能旧 Group 比项目更开放，保持不动
+    echo "[INFO] 推断值低于当前 group 可见性，保持不动（避免误降级）: $ns"
   fi
 done < repos.txt
 

@@ -481,7 +481,8 @@ curl -s --header "PRIVATE-TOKEN: $OLD_TOKEN" \
 
 - Group 可见性会限制其下项目，项目不能比父 Group 更开放。步骤 7 的顺序是「先放宽 Group → 再改项目 → 最后收紧 Group」。
 - 若新实例在 **Admin → Settings → Visibility and access controls** 禁用了 `public` / `internal`，API 会返回 400/403，需先放开或保持 private。
-- 旧实例 Group API 未返回可见性时，脚本会按组内项目的最大可见性推断；推断值只用于创建/项目约束，不用于修改已有 Group，避免误降级。
+- 旧实例 Group API 未返回可见性时，脚本会按组内项目的最大可见性推断：推断值可用于创建 Group 和**放宽**已有 Group，但不会用于**收紧**已有 Group，避免把原本更开放的组误降为 private。
+- **Group 项目更新失败、个人项目成功**：通常是父 Group 仍是 private。重新执行步骤 7 会先按推断值放宽 Group，再更新项目。
 - 已存在的资源不会被步骤 2/3 自动修改，必须显式执行步骤 7。
 
 ### clone / push 提示输入密码

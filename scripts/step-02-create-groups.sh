@@ -100,7 +100,7 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
     echo "$REPO_NAMESPACE" >> groups_created.txt
     echo "[CREATED] group: $REPO_NAMESPACE (visibility=${target_vis:-default})"
   else
-    msg=$(echo "$resp" | jq -r '.message // .error // .' 2>/dev/null | head -n 1 || true)
+    msg=$(echo "$resp" | jq -c 'if .message then .message elif .error then .error else . end' 2>/dev/null | head -n 1 || true)
     echo "[ERROR] create group failed: $REPO_NAMESPACE -> ${msg:-$resp}"
     echo "[HINT] 若为 400/403，请检查新实例是否禁用了 public/internal 可见性"
   fi
