@@ -36,327 +36,371 @@
 
 ---
 
-## 三、工具能做什么？
 
-### 3.1 仓库迁移（6 步 + 可选第 7 步）
+## 三、先选路线
 
-```
-步骤 1          步骤 2              步骤 3              步骤 4          步骤 5          步骤 6
-拉取项目列表 → 创建 Group      → 创建 Project     → Mirror Clone → Push 到新实例 → 输出汇总
-   API         (仅 group)          (group/user)        git            git
-                                                    步骤 7（可选）
-                                                    回填可见性
-```
+两条路线都会跑仓库脚本和用户脚本。差别只有一处：**有没有个人项目**。
 
-| 步骤 | 说明 |
-|------|:------|
-| 1 | 分页调用 API，生成 `repos.txt`（含 namespace 类型与可见性） |
-| 2 | 仅为 Group 命名空间创建 Group；个人 namespace 自动跳过，创建时对齐旧实例可见性 |
-| 3 | Group 项目建在 Group 下；个人项目建在用户命名空间下，创建时对齐旧实例可见性 |
-| 4 | 从旧 GitLab `git clone --mirror` 到本地 |
-| 5 | 并行 `git push --mirror` 到新 GitLab |
-| 6 | 统计成功/失败数量 |
-| 7 | 可选：把已创建 Group/Project 的可见性回填为旧实例的值（`all` 不包含此步） |
+个人项目（`repos.txt` 里 `namespace_kind` 为 `user`，例如 `hanqunfeng/wifitest`）必须建在对应用户的命名空间下。新实例上还没有这个用户时，仓库步骤 3 会跳过它。所以用户要在步骤 3 之前建好。
 
-> 新版 GitLab 默认把项目建成 `private`。步骤 1 会采集旧实例的 `visibility`，步骤 2/3 创建时直接对齐；若资源早已创建过，可用步骤 7 统一回填。
+只有 Group 项目时，没有这种依赖，仓库可以先迁完，用户和成员后补。
 
-### 3.2 用户迁移（3 步 + 可选第 4 步，独立入口）
+| | 路线一：只有 Group 项目 | 路线二：还有个人项目 |
+|---|---|---|
+| 仓库步骤 | 先跑完 `1` → `6` | `1`、`2` 之后插入用户，再跑 `3` → `6` |
+| 用户步骤 1、2、3 | 仓库完成之后 | 用户 1、2 在仓库步骤 3 **之前**；用户 3 在步骤 6 **之后** |
+| 用户步骤 4 | 可选，见下文。两条路线都放在最后 | 同左 |
 
-```
-用户步骤 1           用户步骤 2              用户步骤 3                  用户步骤 4（可选）
-收集项目访问用户  →  在新实例创建本地用户  →  同步 Group/Project 成员  →  恢复 blocked 状态
-```
+路线一只处理 Group 项目。`repos.txt` 里若还有个人项目，步骤 2 不会为它们建 Group，步骤 3 会因用户不存在而跳过。确认要迁这些个人项目时，改走路线二：补跑用户步骤 1、2，再执行仓库步骤 3。
 
-用户迁移与仓库迁移 **解耦**，可按需执行，不影响仓库步骤编号。
-
-其中**第 4 步用于处理离职账号**：有些用户虽然已被 block，名下却还有个人项目。直接跳过会导致这些项目无法创建，因此工具支持在 `scripts/config.sh` 设置 `INCLUDE_BLOCKED_USERS`：
-
-| 取值 | 行为 |
-|:-----|:-----|
-| `false`（默认） | 跳过所有 blocked 用户 |
-| `personal`（推荐） | 只收集在 `repos.txt` 中拥有个人项目的 blocked 用户，避免为无关的离职账号建号、发邮件 |
-| `true` | 收集全部 blocked 用户 |
-
-选定范围后，流程是：
-
-1. 用户步骤 1 按范围收集 `blocked` 用户（保留原 `state`）；
-2. 用户步骤 2 正常创建账号（GitLab 新建用户默认 active），并记录到 `users_to_block.txt`；
-3. 仓库步骤 3/4/5 以 active 状态完成项目创建与推送；
-4. 最后执行用户步骤 4，把这些账号重新 block 回去。
-
-> 顺序很重要：**先迁移项目，后恢复 blocked**。blocked 用户的 namespace 下可能无法创建项目或推送代码。
-
-### 3.3 迁移范围
-
-**包含**：
-- Git 仓库数据（分支、标签、完整提交历史）
-- 用户账号与 Group / Project 成员权限（含 blocked 账号状态的可选恢复）
-- Group / Project 的可见性（private / internal / public）
-
-**不包含**：
-- Issue、Merge Request、Wiki
-- CI/CD 流水线历史、Package Registry 等元数据
-
----
-
-## 四、技术亮点
-
-### 4.1 旧版 API v3 适配
-
-GitLab API 版本演进：
-
-| 版本 | API v3 状态 |
-|------|:------------|
-| 8.x | v3 为默认 API |
-| 9.0 | 引入 v4，v3 仍可用 |
-| 9.5 | v3 停止支持 |
-| **11.0** | **v3 完全移除** |
-
-本工具内置 **v3 → v4** 双 API 适配，支持以下两种迁移组合：
-
-| 场景 | `OLD_GITLAB_API_VERSION` | `NEW_GITLAB_API_VERSION` |
-|:------|--------------------------|--------------------------|
-| 旧版 → 新版（常见） | `v3` | `v4` |
-| 现代实例互迁 | `v4` | `v4` |
-
-### 4.2 Group 与个人项目自动区分
-
-GitLab 中 **username 与 Group 顶级 path 不能重名**。个人项目（如 `hanqunfeng/wifitest`）的 namespace 是用户，不应为其创建 Group。
-
-工具在步骤 1 拉取项目列表时，会识别 `namespace_kind`，并顺带采集旧实例的项目可见性。`repos.txt` 每行 5 列：
-
-```
-group|android|tool|https://gitlab.example.com/android/tool.git|public
-user|hanqunfeng|wifitest|https://gitlab.example.com/hanqunfeng/wifitest.git|internal
-```
-
-| 列 | 字段 | 说明 |
-|:----|:------|:------|
-| 1 | `namespace_kind` | `group`（Group 下项目）或 `user`（个人项目） |
-| 2 | `namespace` | Group 路径或用户名 |
-| 3 | `project` | 项目名（不含 namespace） |
-| 4 | `http_url_to_repo` | HTTP 克隆地址 |
-| 5 | `visibility` | `private` / `internal` / `public`；v3 的 `visibility_level` 会自动映射 |
-
-步骤 2 只为 `group` 类型创建 Group；`user` 类型自动跳过，在步骤 3 挂到对应用户命名空间下。创建时（步骤 2/3）会按第 5 列对齐旧实例可见性，避免新实例默认 `private` 把原本公开的项目锁死。
-
-### 4.3 断点续传
-
-各步骤支持重复执行，已完成的资源自动跳过：
-
-| 步骤 | 跳过条件 |
-|------|:----------|
-| 2 | Group 已存在（已存在资源的可见性不会被本步骤修改） |
-| 3 | Project 已存在（按 `namespace/project` 路径判断） |
-| 4 | 本地 `{namespace}/{project}.git/` 目录已存在 |
-| 5 | 无自动跳过已成功项；空仓库（无分支/标签）直接跳过。失败项记录在 `fail.log` |
-| 7 | 已是目标可见性则跳过；找不到资源则告警并继续（幂等） |
-| 用户 2 | 用户已存在（按 username / email 匹配） |
-| 用户 3 | 成员已存在且权限足够则跳过，否则尝试提升 |
-| 用户 4 | 新实例上已是 `blocked` 则跳过（幂等） |
-
-中途失败可单独重试，无需从头来过。
-
-### 4.4 并行推送与耗时预期
-
-步骤 4 是串行 `git clone --mirror`，步骤 5 支持配置 `CONCURRENCY`（默认 6）并行 mirror push。仓库数量多或单仓体积大时，这两步仍可能跑数小时；建议用 `nohup` 后台执行（见下文「5.6」）。
-
-### 4.5 离职账号与个人项目的正确处理
-
-真实迁移中经常遇到：某个用户早已被 block，但名下还有个人项目。直接跳过该用户，会造成这些项目无法创建；直接创建账号并保持可用，又违背安全要求。工具的处理方式是「先迁移、后恢复」：
-
-| 阶段 | 行为 |
-|------|------|
-| 用户步骤 1 | 按 `INCLUDE_BLOCKED_USERS` 收集 `blocked` / `ldap_blocked` 用户，`users.txt` 保留原 `state` |
-| 用户步骤 2 | 正常创建（新建用户默认 active），写入 `users_to_block.txt` |
-| 仓库步骤 3/4/5 | 账号处于 active，个人项目正常创建、推送 |
-| 用户步骤 4 | 按 `users_to_block.txt` 重新 block；已是 blocked 则跳过（幂等） |
-
-### 4.6 三个容易踩的坑
-
-- **username 必须与旧个人 namespace 一致**：仓库步骤 3 是用 `repos.txt` 里的旧 username 去解析个人 namespace 的。若脚本因为顶级路径冲突自动把 `zhangwen` 改成 `zhangwen-user`，其个人项目就会被永久跳过。因此对拥有个人项目的用户，工具不会降级用户名，而是直接报错并要求先释放路径。
-- **含点号的项目路径**：Rails 会把路径末段的 `.xxx` 当成响应格式，`ns/foo_1.1_bar` 会被解析成 `id=ns/foo_1` + `format=1_bar`，请求直接 302 到登录页。工具统一把 `.` 编码为 `%2E` 来规避。
-- **旧版 v3 会忽略 `?username=` 过滤**：`GET /users?username=xxx` 实际返回全量第一页，按用户名查 id 会落空。脚本按「username 过滤 → search → 分页扫描本地精确匹配」三级兜底，避免迁移个人项目 owner 时静默失败。
-
-### 4.7 可见性对齐（避免新实例全变 private）
-
-新版 GitLab 默认把新建项目设为 `private`，而旧实例上可能混有 `public` / `internal` 项目。工具的处理方式是：
-
-- 步骤 1 采集旧实例每个项目的 `visibility`，写入 `repos.txt` 第 5 列；
-- 步骤 2/3 创建资源时直接带上 `visibility`，一次到位；
-- 对「迁移前已建过」的资源，用可选的步骤 7 批量回填（`./gitlab-migrate.sh 7`）。
-
-步骤 7 的执行顺序是「**先放宽 Group → 再改项目 → 最后收紧 Group**」，避免父 Group 先变私有导致项目无法放宽。若新实例在 Admin 中禁用了 `public` / `internal`，API 会返回 400/403，脚本只告警不中断。
-
----
-
-## 五、快速上手
-
-### 5.1 环境要求
-
-- bash 4+
-- `curl`、`jq`、`git`
-
-### 5.2 安装与配置
+## 四、安装
 
 ```bash
-# 克隆仓库
 git clone https://github.com/hanqunfeng/gitlab-migrate.git
 cd gitlab-migrate
-
-# 创建本地配置
 cp scripts/config.example.sh scripts/config.sh
-```
-
-编辑 `scripts/config.sh`，填入源/目标 GitLab 地址与 Token：
-
-| 变量 | 说明 |
-|------|:------|
-| `OLD_GITLAB` | 源 GitLab 地址 |
-| `NEW_GITLAB` | 目标 GitLab 地址 |
-| `OLD_TOKEN` | 源实例 PAT（`read_repository` 或 `api`） |
-| `NEW_TOKEN` | 目标实例 PAT（`api` + `write_repository`） |
-| `CONCURRENCY` | 并行 push 数量，默认 `6` |
-| `GIT_PROTOCOL` | 步骤 4/5 的 git 传输：`https`（默认）或 `ssh`。`ssh` 时脚本把 HTTPS 地址换成 `git@主机:路径.git`，API 仍用 Token |
-| `GIT_RETRY_TIMES` | 步骤 4/5 网络中断后的重试次数，默认 `3`；设为 `0` 关闭。远端 `Out of memory` 不重试 |
-| `GIT_RETRY_INTERVAL` | 上述重试的间隔秒数，默认 `15` |
-| `MIGRATE_VISIBILITY` | 是否对齐旧实例可见性，默认 `true`；设为 `false` 则沿用目标实例默认值 |
-| `OLD_GITLAB_API_VERSION` | 源实例 API 版本，默认 `v3`（旧版）或 `v4`（现代） |
-| `NEW_GITLAB_API_VERSION` | 目标实例 API 版本，**固定 `v4`** |
-| `OLD_GIT_USER` / `OLD_GIT_PASSWORD` | 旧实例 git HTTP 认证（见下节说明，可选） |
-| `INCLUDE_BLOCKED_USERS` | blocked 用户收集范围：`false`（默认）/ `personal`（仅拥有个人项目的，推荐）/ `true`（全部） |
-
-```bash
-# 添加执行权限
 chmod +x gitlab-migrate.sh gitlab-migrate-users.sh scripts/*.sh
 ```
 
-> **API 与 git 是两套凭据**：`OLD_TOKEN` / `NEW_TOKEN` 只用于 API。旧版 GitLab 的 `private_token` 不能用于 git clone，git 认证只认「账号密码 / OAuth token / 真正的 PAT（≥8.11）」。旧实例推荐直接指定登录账号密码：
->
-> ```bash
-> OLD_GIT_USER="hanqunfeng"
-> OLD_GIT_PASSWORD="your-login-password"
-> ```
->
-> 留空时脚本会检测 `OLD_TOKEN` 是否为 `private_token`：交互运行时提示输入密码（不落盘），非交互环境则要求提供 `OLD_GIT_PASSWORD`。HTTPS 与 SSH 的差异见「5.7」。
+`scripts/config.sh` 已在 `.gitignore` 中，不要提交到公开仓库。
 
-### 5.3 仅迁移 Group 项目
+环境：bash 4+、`curl`、`jq`、`git`。
+
+## 五、配置
+
+编辑 `scripts/config.sh`。下面三块分开填：大家共用的、走 HTTPS 才需要的、走 SSH 才需要的。API 和 git 传输是两套凭据，选 SSH 也不能删掉 Token。
+
+### 两条路线都要填
+
+| 变量 | 说明 |
+|------|------|
+| `OLD_GITLAB` | 源 GitLab 地址，如 `https://old-gitlab.example.com` |
+| `NEW_GITLAB` | 目标 GitLab 地址 |
+| `OLD_TOKEN` | 源实例 Token。拉列表、读成员需要 `api`（或 `read_api`）和 `read_repository` |
+| `NEW_TOKEN` | 目标实例 Token。建 Group / Project / 用户、改成员需要 `api`，推代码需要 `write_repository`。用户迁移需要管理员 `api`（读邮箱、创建用户） |
+| `OLD_GITLAB_API_VERSION` | 源实例 API，`v3` 或 `v4`，默认 `v3` |
+| `NEW_GITLAB_API_VERSION` | 目标实例 API，**固定 `v4`** |
+| `WORKDIR` | 工作目录，默认 `./gitlab-migration` |
+| `CONCURRENCY` | 步骤 5 并行 push 数，默认 `6`。SSH 或大仓库建议降到 `2` 或 `3` |
+| `GIT_RETRY_TIMES` | 步骤 4/5 在网络中断后的重试次数，默认 `3`。`0` 表示不重试。远端 `Out of memory` 不重试 |
+| `GIT_RETRY_INTERVAL` | 重试间隔秒数，默认 `15` |
+
+API 版本只支持下面两种组合。访问 `https://<地址>/api/v3/version` 和 `/api/v4/version`，能返回 JSON 的就是该填的版本。
+
+| 场景 | `OLD_GITLAB_API_VERSION` | `NEW_GITLAB_API_VERSION` |
+|------|--------------------------|--------------------------|
+| 旧版 → 新版（8.x / 9.x 常见） | `v3` | `v4` |
+| 两个现代实例 | `v4` | `v4` |
+
+不要把 `NEW_GITLAB_API_VERSION` 设成 `v3`。目标实例的写入依赖 v4。
+
+GitLab 8.x 默认是 v3。9.0 起推荐 v4，v3 仍在。11.0 起 v3 被删除，只能用 v4。
+
+### 用户步骤 4 才用到的参数
+
+`INCLUDE_BLOCKED_USERS` 决定用户步骤 1 收不收旧实例上已锁定（`blocked` / `ldap_blocked`）的用户。用户步骤 4 只处理这里收进来、并由用户步骤 2 写入 `users_to_block.txt` 的账号。
+
+| 取值 | 行为 |
+|------|------|
+| `false`（默认） | 不收集。没有 `users_to_block.txt`，用户步骤 4 无事可做 |
+| `personal` | 只收集在 `repos.txt` 里拥有个人项目的 locked 用户。路线二需要迁这些人的个人项目时用这个 |
+| `true` | 收集全部 locked 用户。没有个人项目的离职账号也会被建号，并收到密码重置邮件 |
+
+两条路线都是等仓库步骤 3、4、5 完成后再跑用户步骤 4。锁定用户的命名空间下可能无法建项目或推代码，所以不能在仓库步骤 3 之前就把他们重新锁定。
+
+### 代码传输：HTTPS
+
+步骤 4、5 默认走 HTTPS。在公共配置之外再加上：
 
 ```bash
-./gitlab-migrate.sh 1    # 拉取项目列表
-./gitlab-migrate.sh 2    # 创建 Group
-./gitlab-migrate.sh 3    # 创建 Project
-./gitlab-migrate.sh 4    # Mirror clone（仓库多时较耗时，建议 nohup，见 5.6）
-./gitlab-migrate.sh 5    # Push（同上）
-./gitlab-migrate.sh 6    # 查看汇总
+GIT_PROTOCOL="https"
+OLD_GIT_USER="你的用户名"
+OLD_GIT_PASSWORD="登录密码"
 ```
 
-### 5.4 含个人项目的完整流程
+`OLD_TOKEN` / `NEW_TOKEN` 只用于 API。旧版 GitLab 的 `private_token`（`GET /user` 返回的那个）不能用于 `git clone`。git 认的是账号密码、OAuth access token，或 GitLab ≥ 8.11 的 Personal Access Token。
 
-个人项目要求目标实例上 **已存在对应用户**，推荐顺序：
+| 方式 | 用户名 | 密码 | 适用 |
+|------|--------|------|------|
+| 账号密码 | GitLab 用户名 | 登录密码 | 所有版本，旧实例建议用这个 |
+| OAuth access token | `oauth2` | OAuth token | 支持 OAuth 的版本 |
+| Personal Access Token | Token 所属用户 | 该 PAT | GitLab ≥ 8.11 |
 
-```bash
-./gitlab-migrate.sh 1              # 拉列表
-./gitlab-migrate.sh 2              # 建 Group（跳过个人 namespace）
+两项留空时，脚本会看 `OLD_TOKEN` 是不是旧版 `private_token`。交互运行会提示输入密码（不落盘）；`nohup` 下无法输入，必须事先写好 `OLD_GIT_PASSWORD`。
 
-./gitlab-migrate-users.sh 1        # 收集用户
-./gitlab-migrate-users.sh 2        # 创建用户（须在步骤 3 之前）
+大仓库走 HTTPS 时，pack 经过 HTTP 和 TLS，中途可能断开，日志里常见 `RPC failed; curl 56`、`unexpected eof`、`the remote end hung up unexpectedly`。先把缓冲调到 500MB 再重跑。这项只影响 HTTPS。
 
-./gitlab-migrate.sh 3              # 建 Project
-./gitlab-migrate.sh 4 5 6          # clone / push / 汇总（仓库多时建议 nohup，见 5.6）
-
-./gitlab-migrate-users.sh 3        # 同步成员关系
-./gitlab-migrate-users.sh 4        # 可选：把旧实例 blocked 的账号重新 block
-```
-
-若个人项目 owner 在旧实例已是 `blocked`，先在 `scripts/config.sh` 设置 `INCLUDE_BLOCKED_USERS="personal"`，再按上面的顺序执行；用户步骤 4 放最后，确保项目创建与推送时账号仍是 active。
-
-### 5.5 可见性回填（可选）
-
-若资源是在旧版脚本（未采集可见性）中创建、在新实例上全是 `private`，先重跑步骤 1 生成含 `visibility` 的 `repos.txt`，再执行步骤 7：
+这条配置改的是 **跑迁移脚本那台机器**上、**当前跑脚本的用户** 的 Git 客户端（本机 `~/.gitconfig`），不是 GitLab 服务器，也不是系统用户 `git`：
 
 ```bash
-./gitlab-migrate.sh 1            # 重新采集旧实例 visibility
-./gitlab-migrate.sh 7            # 交互确认后按旧实例可见性回填
-FORCE=true ./gitlab-migrate.sh 7 # 跳过确认（脚本化场景）
-```
-
-> 步骤 7 只改可见性，不创建/删除资源；`all` 不包含步骤 7，需要显式执行。
-
-### 5.6 步骤 4/5 耗时与后台运行
-
-步骤 4、5 要完整搬运仓库数据：仓库一多、体积一大，耗时往往很长，不适合一直挂着 SSH 交互会话。建议用 `nohup` 后台跑，并提前在 `scripts/config.sh` 写好 git 凭据（尤其是 `OLD_GIT_PASSWORD`）——`nohup` 下无法交互输入密码。
-
-```bash
-# 分别后台跑步骤 4、5
-nohup ./gitlab-migrate.sh 4 > step4-clone.log 2>&1 &
-nohup ./gitlab-migrate.sh 5 > step5-push.log 2>&1 &
-
-# 或一次跑完 clone / push / 汇总
-nohup ./gitlab-migrate.sh 4 5 6 > migrate-456.log 2>&1 &
-
-# 查看进度
-tail -f step4-clone.log
-# 或
-tail -f migrate-456.log
-```
-
-走 HTTPS 时，单个仓库很大，clone 或 push 可能中途断开，日志里常见 `RPC failed; curl 56`、`unexpected eof while reading` 或 `the remote end hung up unexpectedly`。先把 git 的 HTTP 缓冲调到 500MB 再重跑：
-
-```bash
+# 在跑 ./gitlab-migrate.sh 的那台机器上、用跑脚本的同一用户执行
 git config --global http.postBuffer 524288000
-./gitlab-migrate.sh 4
 ```
 
-这是本机 git 的全局设置，只影响之后的 HTTPS clone/push。两种方式的差异见「5.7」。
+### 代码传输：SSH
 
-步骤 4 已存在的本地裸仓库会自动跳过，可安全续跑。步骤 5 不会跳过已成功项；每次开始前把已有的 `success.log` / `fail.log` 移到 `history/`，再从空文件记录这一次。步骤 6 只统计当前这两个文件。
+不需要 `OLD_GIT_PASSWORD`。把传输改成 SSH 即可，Token 仍然保留给 API：
 
-### 5.7 HTTPS 与 SSH
+```bash
+GIT_PROTOCOL="ssh"
+```
 
-`GIT_PROTOCOL` 默认 `https`。`repos.txt` 和实例地址保持 HTTPS；设为 `ssh` 时，步骤 4/5 把地址换成 `git@主机:路径.git`。API 两种方式都仍然使用 Token。
+`repos.txt` 里仍是 HTTPS 地址。步骤 4、5 会换成 `git@主机:组/项目.git`。
 
-两边网络都正常时，峰值带宽差不多。大仓库走 HTTPS 时，pack 要经过 Git smart HTTP 和 TLS，中途容易被断开，看起来就像变慢或失败。SSH 在一条通道里直接传 pack，不经过这层 HTTP，大仓库通常更稳，也不用配置 `http.postBuffer`。
-
-**两种方式都要注意：**
-
-- 仓库多或体积大时耗时长，用上一节的 `nohup` 后台跑。
-- 步骤 4 已存在的本地裸仓库会跳过。中途从 HTTPS 改成 SSH（或反过来）再跑，已完成的不会重克隆；失败时删掉的残缺目录会按当前协议重新 clone。
-- 步骤 5 不会跳过已成功项。换协议后会把所有本地裸仓库再 push 一次；远端没有被人改过时，只是再对齐 refs。
-- 步骤 5 并发过高时，新实例可能拒绝连接或返回 502/503，把 `CONCURRENCY` 调低。
-- 网络中断（`curl 56`、连接重置、超时，以及**没有**伴随 `Out of memory` 的 `early EOF`）会自动重试，默认再试 3 次、间隔 15 秒，用 `GIT_RETRY_TIMES` / `GIT_RETRY_INTERVAL` 调整。
-- 日志里出现 `Out of memory` 或 `malloc failed` 时不重试。这是对应 GitLab 打包时内存不足；后面的 `early EOF`、`possible repository corruption` 是连带报错。到那台机器上用 git 用户设置 `pack.windowMemory 100m`、`pack.threads 1`，或给机器加 swap，然后再重跑。
-
-**HTTPS 额外注意：**
-
-- git 认证是账号密码、OAuth token 或真正的 PAT（GitLab ≥ 8.11）。旧版 `private_token` 只能调 API。`nohup` 下无法输入密码，须事先写好 `OLD_GIT_PASSWORD`。
-- 大仓库中断时，日志常见 `RPC failed; curl 56`、`unexpected eof while reading`、`the remote end hung up unexpectedly`。先执行 `git config --global http.postBuffer 524288000`（500MB）。这项配置只影响 HTTPS。
-
-**SSH 额外注意：**
-
-- 跑迁移的机器要能连上旧、新实例的 SSH 端口（默认 22）。端口不同时，在 `~/.ssh/config` 里指定 `Port`。
-- 旧实例建议用 RSA。公钥加到两边有读/写权限的账号，并先确认能登录：
+1. 在跑迁移的机器上生成密钥。旧实例建议用 RSA：
 
 ```bash
 ssh-keygen -t rsa -b 4096 -C "gitlab-migrate"
 cat ~/.ssh/id_rsa.pub
+```
+
+2. 把同一把公钥加到旧、新 GitLab 上有读/写权限的账号。
+3. 两边各登录一次，把主机指纹写入 `~/.ssh/known_hosts`。看到询问时输入 `yes`：
+
+```bash
 ssh -T git@旧GitLab主机
 ssh -T git@新GitLab主机
 ```
 
-账号公钥和主机指纹是两回事。`id_rsa.pub` 贴到旧、新 GitLab 的 SSH Keys，只表示这个账号被允许登录。每台 GitLab 还有自己的主机密钥，本机第一次连接时才会把指纹写入 `~/.ssh/known_hosts`。
+账号公钥和主机指纹不是一回事。公钥只表示这个账号可以登录。每台 GitLab 还有自己的主机密钥。步骤 4/5 使用 `BatchMode`，指纹不在 `known_hosts` 里时不会询问，直接报 `Host key verification failed`。旧实例能 clone、新实例一 push 就失败，通常是因为这台机器以前连过旧主机，新主机名还没有指纹。若提示 `REMOTE HOST IDENTIFICATION HAS CHANGED`，先删掉 `known_hosts` 里那一行，再执行 `ssh -T`。
 
-步骤 4/5 使用 `BatchMode=yes`。指纹不在 `known_hosts` 里时，SSH 不会询问 yes/no，直接报 `Host key verification failed`。旧实例能 clone、新实例一 push 就失败，通常是因为这台机器以前 SSH 登录过旧主机，旧指纹已经在 `known_hosts` 里，新主机名还没有。两边贴同一把账号公钥不能代替 `ssh -T`。
+密钥口令留空，或先 `ssh-add`。设了口令又没放进 agent 时，`nohup` 会停在输入口令。SSH 默认端口 22，其他端口写在 `~/.ssh/config` 的 `Port` 里。
 
-两边的 `ssh -T` 都要在跑迁移的这台机器上执行，看到询问时输入 `yes`，出现欢迎语后再开始步骤 4/5。若提示 `REMOTE HOST IDENTIFICATION HAS CHANGED`，说明该主机重装过，先删掉 `known_hosts` 里对应的旧行，再执行一次 `ssh -T`。
+两边网络正常时，峰值带宽差不多。大仓库走 SSH 通常更稳，因为不经过 Git 的 smart HTTP，也不用 `http.postBuffer`。步骤 5 的每一路 push 都是一条独立 SSH 连接，并发太高时 sshd 会在握手阶段直接断开（`kex_exchange_identification: Connection closed`），把 `CONCURRENCY` 降到 `2` 或 `3`。
 
-- 密钥口令留空，或先 `ssh-add`，否则后台任务会停在输入口令。
-- 确认能登录后，在 `config.sh` 设置 `GIT_PROTOCOL="ssh"`。
-- 并发过高时，新实例的 sshd 可能直接拒绝新连接，同样把 `CONCURRENCY` 调低。
+## 六、路线一：只有 Group 项目
+
+先迁完仓库，再创建用户并同步成员。
+
+```bash
+./gitlab-migrate.sh 1    # 拉取项目列表，生成 repos.txt
+./gitlab-migrate.sh 2    # 创建 Group（个人 namespace 会跳过）
+./gitlab-migrate.sh 3    # 创建 Group 下的空项目
+./gitlab-migrate.sh 4    # 从旧实例 mirror clone 到本地
+./gitlab-migrate.sh 5    # mirror push 到新实例
+./gitlab-migrate.sh 6    # 看本次成功/失败数量
+
+./gitlab-migrate-users.sh 1    # 收集有项目访问权的用户
+./gitlab-migrate-users.sh 2    # 在新实例创建用户
+./gitlab-migrate-users.sh 3    # 同步 Group / Project 成员
+```
+
+仓库多或单仓很大时，步骤 4、5 往往要跑很久，用 `nohup`，见下文「十一、步骤 4 和 5」。
+
+需要把旧实例上已锁定的账号在新实例重新锁定时，确认 `INCLUDE_BLOCKED_USERS` 不是 `false`，再在最后执行用户步骤 4。
+
+## 七、路线二：还有个人项目
+
+用户步骤 1、2 必须夹在仓库步骤 2 和 3 之间。步骤 3 用 `repos.txt` 里的旧用户名找个人命名空间，用户还没建好就会把这些项目记入 `projects_skipped_user.txt` 并跳过。
+
+```bash
+./gitlab-migrate.sh 1    # 拉取项目列表（含 group / user）
+./gitlab-migrate.sh 2    # 只建 Group
+
+./gitlab-migrate-users.sh 1    # 收集用户（依赖 repos.txt）
+./gitlab-migrate-users.sh 2    # 创建用户。须在仓库步骤 3 之前
+
+./gitlab-migrate.sh 3    # 创建项目。个人项目此时可以挂到对应用户下
+./gitlab-migrate.sh 4    # mirror clone
+./gitlab-migrate.sh 5    # mirror push
+./gitlab-migrate.sh 6    # 汇总
+
+./gitlab-migrate-users.sh 3    # 同步成员
+```
+
+若被锁定的用户名下还有个人项目，先把 `INCLUDE_BLOCKED_USERS` 设为 `personal`，否则用户步骤 1 不会收集他们，步骤 3 仍然会跳过其个人项目。仓库步骤 3、4、5 都完成后再执行用户步骤 4，把这些账号重新锁定。
+
+拥有个人项目的用户，新实例上的 username 必须和旧的一致。若顶级路径已被同名 Group 占用，用户步骤 2 会直接失败，不会改成 `用户名-user`。先在新实例上释放该路径，再重跑用户步骤 2 和仓库步骤 3。
+
+## 八、用户步骤 4：按 INCLUDE_BLOCKED_USERS 重新锁定
+
+这是可选项，不在两条路线的主序列里，两条路线都放在最后。
+
+| `INCLUDE_BLOCKED_USERS` | 用户步骤 4 |
+|-------------------------|------------|
+| `false` | 不收集 locked 用户，步骤 4 无事可做 |
+| `personal` 或 `true` | 用户步骤 2 创建账号（新建用户默认是 active），并写入 `users_to_block.txt`。步骤 4 按这个文件重新 block，已经是 blocked 的会跳过 |
+
+```bash
+./gitlab-migrate-users.sh 4
+```
+
+`./gitlab-migrate-users.sh all` 只跑用户步骤 1 到 3，不包含 4。
+
+新用户创建时会让 GitLab 发密码重置邮件。SSH Key 和 PAT 需要用户自己在新实例上重新添加。
+
+## 九、仓库步骤 7：给以前的迁移补可见性
+
+当前脚本在 `MIGRATE_VISIBILITY` 为默认的 `true` 时，步骤 2、3 创建 Group 和 Project 就会带上旧实例的可见性。这次按路线一或路线二跑完的，不用再跑步骤 7。
+
+步骤 7 给已经用旧版脚本迁完的实例用。那些 Group / Project 当初没传 `visibility`，在新 GitLab 上全是 `private`。它只修改可见性，不创建、不删除、不推代码。`./gitlab-migrate.sh all` 不包含步骤 7。
+
+```bash
+./gitlab-migrate.sh 1            # 旧的 repos.txt 没有 visibility 列时，先重新拉列表
+./gitlab-migrate.sh 7            # 交互确认后回填
+FORCE=true ./gitlab-migrate.sh 7 # 跳过确认
+```
+
+顺序是先放宽 Group，再改项目，最后收紧 Group。项目的可见性不能高于父 Group。新实例若在 Admin 里禁用了 `public` / `internal`，API 会返回 400/403。`MIGRATE_VISIBILITY=false` 时，步骤 2、3 和步骤 7 都不改可见性，沿用目标实例的默认值。
+
+## 十、各步骤做什么
+
+仓库入口是 `./gitlab-migrate.sh`，用户入口是 `./gitlab-migrate-users.sh`。两边的步骤编号互不影响。
+
+| 步骤 | 做什么 |
+|------|--------|
+| 仓库 1 | 从旧实例拉项目列表，写成 `repos.txt`（含 `group`/`user` 和可见性） |
+| 仓库 2 | 只为 Group 命名空间建 Group。个人 namespace 跳过，避免和用户名抢顶级路径 |
+| 仓库 3 | 建空项目。Group 项目建在 Group 下，个人项目建在用户命名空间下 |
+| 仓库 4 | `git clone --mirror` 到本地 `{namespace}/{project}.git` |
+| 仓库 5 | `git push --mirror` 到新实例。空仓库（没有分支和标签）直接跳过 |
+| 仓库 6 | 统计本次 `success.log` / `fail.log` |
+| 仓库 7 | 可选。给旧脚本创建的资源回填可见性，见上一节 |
+| 用户 1 | 按 `repos.txt` 收集有访问权的用户（含 Group 继承成员和个人项目 owner） |
+| 用户 2 | 在新实例创建用户；已存在则记下 ID 映射 |
+| 用户 3 | 把 Group / Project 成员同步到新实例 |
+| 用户 4 | 可选。按 `INCLUDE_BLOCKED_USERS` 的收集结果重新锁定 |
+
+`repos.txt` 每行一条，`|` 分隔：
+
+```text
+namespace_kind|namespace|project|http_url_to_repo|visibility
+```
+
+```text
+group|android|tool|https://gitlab.example.com/android/tool.git|public
+user|hanqunfeng|wifitest|https://gitlab.example.com/hanqunfeng/wifitest.git|internal
+```
+
+只有 4 列的旧文件仍能读。这种情况下新建资源按 `private` 处理，步骤 7 会要求先重跑步骤 1。
+
+可以只跑其中几步：
+
+```bash
+./gitlab-migrate.sh              # 帮助
+./gitlab-migrate.sh all          # 仓库步骤 1–6，不含 7，也不含用户步骤
+./gitlab-migrate.sh 4 5 6
+./gitlab-migrate-users.sh all    # 用户步骤 1–3，不含 4
+```
+
+## 十一、步骤 4 和 5
+
+这两步搬运全部仓库数据，数量多或单仓大时会跑很久。`nohup` 不会询问密码或主机指纹，HTTPS 要先写好 `OLD_GIT_PASSWORD`，SSH 要先做完 `ssh -T`。
+
+```bash
+nohup ./gitlab-migrate.sh 4 > step4-clone.log 2>&1 &
+nohup ./gitlab-migrate.sh 5 > step5-push.log 2>&1 &
+tail -f step4-clone.log
+```
+
+路线二若还要把汇总接在同一次后台任务里，用 `nohup ./gitlab-migrate.sh 4 5 6 > migrate-456.log 2>&1 &`。路线二的用户步骤 3 仍然要等这次结束再跑。
+
+网络中断（`curl 56`、连接重置、超时，以及没有伴随 `Out of memory` 的 `early EOF`）会按 `GIT_RETRY_TIMES` 重试。日志里出现 `Out of memory` 或 `malloc failed` 时不重试：那是 **GitLab 服务器**在打包时内存不足，后面的 `early EOF`、`possible repository corruption` 是连带报错。
+
+要改配置的是 **GitLab 所在那台服务器**，不是跑迁移脚本的机器：
+
+| 报错发生在 | 登录哪台机器改配置 |
+|------------|--------------------|
+| 步骤 4 `clone` | **源 GitLab**（旧实例）服务器 |
+| 步骤 5 `push` | **目标 GitLab**（新实例）服务器 |
+
+Omnibus 安装下，打包由系统用户 `git` 执行，读的是该用户自己的 `~/.gitconfig`。用 `root` 或你自己的登录账号执行 `git config --global` **无效**。在对应 GitLab 服务器上执行：
+
+```bash
+sudo -u git git config --global pack.windowMemory 100m
+sudo -u git git config --global pack.threads 1
+sudo -u git git config --global pack.deltaCacheSize 128m
+```
+
+内存长期紧张时，给 **这台 GitLab 服务器**加 swap，然后再重跑对应步骤。跑迁移脚本那台机器上的 `git config`、以及当前跑脚本的用户，解决不了远端打包 OOM。
+
+空仓库没有分支和标签。步骤 5 会直接 `[SKIP]`，记入 `success.log`，不会去 push，也不会被误判成网络中断。
+
+步骤 4 已有本地目录会跳过。中途从 HTTPS 改成 SSH 再跑，已 clone 完的不会重拉。步骤 5 不跳过已成功项，换传输方式后会再 push 一次；远端没有被人改过时，只是再对齐 refs。
+
+步骤 5 开始前，若已有 `success.log` / `fail.log`，会移到 `gitlab-migration/history/`（文件名带时间戳），再从空文件记录这一次。步骤 6 只统计当前这两个文件。
+
+每一步结束都会打横幅：全部成功是 `[DONE] 步骤 N 完成`，有失败或中途退出是 `[FAIL] 步骤 N 结束，未全部成功`。
+
+## 十二、断点续传
+
+| 步骤 | 再跑时 |
+|------|--------|
+| 仓库 1 | 清空并重写 `repos.txt` |
+| 仓库 2 | Group 已存在则跳过；个人 namespace 始终跳过。不修改已有 Group 的可见性 |
+| 仓库 3 | 同路径项目已存在则跳过。不修改已有项目的可见性 |
+| 仓库 4 | 本地 `{namespace}/{project}.git/` 已存在则跳过。失败会删掉残缺目录 |
+| 仓库 5 | 不跳过已成功项。空仓库跳过。失败记在本次 `fail.log` |
+| 仓库 7 | 已是目标可见性则跳过 |
+| 用户 2 | 用户名或邮箱已存在则只记映射 |
+| 用户 3 | 成员已在且权限够则跳过，否则尝试提升 |
+| 用户 4 | 新实例上已是 blocked 则跳过 |
+
+## 十三、目录与日志
+
+```text
+.
+├── gitlab-migrate.sh              # 仓库步骤 1–6，另有可选的 7
+├── gitlab-migrate-users.sh        # 用户步骤 1–4
+├── scripts/
+│   ├── config.example.sh
+│   ├── config.sh                  # 本地配置，不提交
+│   ├── step-01 … step-07
+│   └── user-step-01 … user-step-04
+└── gitlab-migration/              # 运行时目录，自动创建
+    ├── repos.txt
+    ├── groups_created.txt
+    ├── projects_created.txt
+    ├── projects_skipped_user.txt
+    ├── users.txt                  # old_id|username|email|name|state
+    ├── users_mapped.txt           # old_id|new_id|username|email
+    ├── users_created.txt
+    ├── users_to_block.txt         # 用户步骤 4 读取
+    ├── members_fail.log
+    ├── success.log                # 本次 push
+    ├── fail.log
+    ├── history/
+    └── {namespace}/{project}.git/
+```
+
+日志前缀：`[INFO]` 流程，`[CREATED]` 新建，`[SKIP]` 跳过，`[CLONE]` / `[PUSH]` git 操作，`[OK]` / `[FAIL]` 步骤 5 的结果，`[BLOCKED]` 用户步骤 4 锁定成功，`[ERROR]` 错误。
+
+本工具不提供远程删除。新版 GitLab 的删除多数是延迟删除，API 删掉后仍要等保留期。误建的 Group / Project 在 Web 或 Admin 里删。本地 mirror 直接删 `gitlab-migration/` 下对应目录。
+
+## 十四、常见问题
+
+### 个人项目在步骤 3 被跳过
+
+看 `projects_skipped_user.txt`。
+
+1. 新实例上还没有这个用户：这是路线二的顺序问题。先跑用户步骤 2，再重跑仓库步骤 3。
+2. 该用户在旧实例是 `blocked`，而 `INCLUDE_BLOCKED_USERS` 仍是 `false`：改成 `personal` 后重跑用户步骤 1、2，再重跑仓库步骤 3。仓库步骤 3、4、5 完成后再跑用户步骤 4。
+
+### 创建用户报 username 已被占用，用户列表里却没有
+
+用户名和 Group 的顶级路径共用命名空间。以前若把个人 namespace 建成了 Group，就无法再创建同名用户。在 Admin 里删除那个 Group（等延迟删除结束），确认仓库步骤 2 会跳过 `user` namespace，然后重试。有个人项目的用户不能改用别的用户名。
+
+### API 返回 `You are being redirected`
+
+常见原因是 API 版本和实例不一致，或项目路径里的 `/` 没有编码成 `%2F`。路径里的 `.` 也要编成 `%2E`，否则 Rails 会把最后一段的 `.xxx` 当成响应格式。脚本已处理这两种编码。
+
+### 旧版 v3 拉到的成员是空的
+
+`/projects/:id/members` 只有直接成员，Group 继承的成员在 `/groups/:id/members`。个人项目的成员列表经常是空的，权限在 owner 上，脚本会收集 owner。v3 的 namespace 没有 `kind`，步骤 1 用 `owner_id` 判断是不是个人项目。
+
+### clone / push 仍在问密码
+
+HTTPS 下检查 `OLD_GIT_USER` / `OLD_GIT_PASSWORD`，或确认 `OLD_TOKEN` 是真正的 PAT 而不是旧版 `private_token`。SSH 下这不是密码问题，先看是不是 `Host key verification failed`。
+
+### 提示没有 `scripts/config.sh`
+
+```bash
+cp scripts/config.example.sh scripts/config.sh
+```
 
 ---
 
-## 六、配套文档
+## 十五、配套文档
 
 仓库内还附带 GitLab 新实例部署相关文档，方便「新装 + 迁移」一条龙：
 
@@ -367,7 +411,7 @@ ssh -T git@新GitLab主机
 
 ---
 
-## 七、总结
+## 十六、总结
 
 `gitlab-migrate` 面向 **GitLab 跨多个大版本迁移** 这一特定场景，用 Shell 脚本把「拉列表 → 建资源 → mirror 迁移 → 同步权限」串成可重复执行、可断点续跑的流水线，同时对齐旧实例的项目可见性，避免迁移后项目全变 `private`。相比手工逐个 `git clone --mirror` + `git push --mirror`，以及自己处理 v3 API、Group/个人项目差异，这套工具能显著降低出错率和人力成本。
 
@@ -377,6 +421,3 @@ ssh -T git@新GitLab主机
 - **协议**：MIT
 - 欢迎 Star、提 Issue、PR
 
----
-
-**标签**：`GitLab` `DevOps` `代码迁移` `Shell` `开源工具` `API v3` `镜像仓库`

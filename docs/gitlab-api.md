@@ -53,7 +53,7 @@ GROUP="android"
 PROJECT="tool"
 PROJECT_PATH="android/tool"              # group 项目
 USER_PROJECT_PATH="hanqunfeng/wifitest"  # 个人项目
-USERNAME="hanqunfeng"
+GL_USERNAME="hanqunfeng"   # 勿用 USERNAME：zsh 里 USERNAME 是登录用户名，赋值无效
 USER_ID="42"
 NAMESPACE_ID="123"
 
@@ -315,8 +315,8 @@ curl -s --request POST \
 
 # v4：在用户个人命名空间下创建 Project
 USER_NAMESPACE_ID=$(curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v4/namespaces?search=$USERNAME" \
-  | jq -r --arg u "$USERNAME" '[.[] | select(.path == $u and .kind == "user") | .id] | first')
+  "$GITLAB/api/v4/namespaces?search=$GL_USERNAME" \
+  | jq -r --arg u "$GL_USERNAME" '[.[] | select(.path == $u and .kind == "user") | .id] | first')
 
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
@@ -361,7 +361,7 @@ email=...&username=...&name=...&reset_password=true&skip_confirmation=true
 ```bash
 # v4：按 username 查找用户
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v4/users?username=$USERNAME" | jq .
+  "$GITLAB/api/v4/users?username=$GL_USERNAME" | jq .
 
 # v4：按 email 搜索用户
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
@@ -374,12 +374,12 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 # v4：创建用户（本仓库用户步骤 2 同款，需管理员权限）
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
-  --data "email=han@example.com&username=$USERNAME&name=Han%20Qunfeng&reset_password=true&skip_confirmation=true" \
+  --data "email=han@example.com&username=$GL_USERNAME&name=Han%20Qunfeng&reset_password=true&skip_confirmation=true" \
   "$GITLAB/api/v4/users" | jq .
 
 # v3：按 username 查找用户（8.4 之前会忽略该参数；建议改用 ?search= 并精确匹配）
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v3/users?username=$USERNAME" | jq .
+  "$GITLAB/api/v3/users?username=$GL_USERNAME" | jq .
 
 # v3：获取用户详情
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
@@ -388,7 +388,7 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 # v3：创建用户（7.x–9.0 用 confirm=false 跳过确认；9.1+ 改用 skip_confirmation=true）
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
-  --data "email=han@example.com&username=$USERNAME&name=Han%20Qunfeng&password=TempPass123&confirm=false" \
+  --data "email=han@example.com&username=$GL_USERNAME&name=Han%20Qunfeng&password=TempPass123&confirm=false" \
   "$GITLAB/api/v3/users" | jq .
 ```
 
@@ -483,13 +483,13 @@ curl -s --request PUT \
 ```bash
 # v4：搜索用户个人命名空间（本仓库步骤 3 同款）
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v4/namespaces?search=$USERNAME" \
-  | jq --arg u "$USERNAME" '[.[] | select(.path == $u and .kind == "user")]'
+  "$GITLAB/api/v4/namespaces?search=$GL_USERNAME" \
+  | jq --arg u "$GL_USERNAME" '[.[] | select(.path == $u and .kind == "user")]'
 
 # v4：回退方案——从用户详情获取 namespace_id
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v4/users?username=$USERNAME" \
-  | jq --arg u "$USERNAME" '[.[] | select(.username == $u)] | first | {id, username, namespace_id}'
+  "$GITLAB/api/v4/users?username=$GL_USERNAME" \
+  | jq --arg u "$GL_USERNAME" '[.[] | select(.username == $u)] | first | {id, username, namespace_id}'
 ```
 
 回退方案：`GET /api/v4/users/:id` 读取 `namespace_id` 字段（该字段仅在**管理员**响应中返回）。

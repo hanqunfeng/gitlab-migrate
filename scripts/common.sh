@@ -181,11 +181,15 @@ git_print_oom_hint() {
   fi
   echo "[HINT] ${where}在打包时内存不足（Out of memory / malloc failed）。" >&2
   echo "[HINT] 这不是网络中断，脚本不会重试。后面的 early EOF、possible repository corruption 是进程退出后的连带报错。" >&2
-  echo "[HINT] 在该机器上用运行 Git 的系统用户（通常是 git）执行：" >&2
-  echo "[HINT]   git config --global pack.windowMemory 100m" >&2
-  echo "[HINT]   git config --global pack.threads 1" >&2
-  echo "[HINT]   git config --global pack.deltaCacheSize 128m" >&2
-  echo "[HINT] 内存长期紧张时给这台机器加 swap，然后再重跑当前步骤。" >&2
+  echo "[HINT] 请登录对应的 GitLab 服务器（不是跑迁移脚本的机器）处理：" >&2
+  echo "[HINT] - 步骤 4 clone 失败：改源 GitLab（旧实例）服务器" >&2
+  echo "[HINT] - 步骤 5 push 失败：改目标 GitLab（新实例）服务器" >&2
+  echo "[HINT] Omnibus 下打包由系统用户 git 执行；用 root 或个人账号改 git config --global 无效。" >&2
+  echo "[HINT] 在该 GitLab 服务器上执行：" >&2
+  echo "[HINT]   sudo -u git git config --global pack.windowMemory 100m" >&2
+  echo "[HINT]   sudo -u git git config --global pack.threads 1" >&2
+  echo "[HINT]   sudo -u git git config --global pack.deltaCacheSize 128m" >&2
+  echo "[HINT] 内存长期紧张时给这台 GitLab 服务器加 swap，然后再重跑当前步骤。" >&2
 }
 
 # Host key verification failed：本机还没信任这台 GitLab 的主机指纹。
