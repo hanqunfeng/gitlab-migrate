@@ -16,12 +16,13 @@
 # - git
 # - curl/jq 不直接使用，但依赖 `scripts/config.sh` 里的 token 等配置
 #
-# 认证方式：
-# - 使用 `OLD_TOKEN` 通过 GitLab 的 HTTP Basic 方式鉴权
-# - 用户名默认取 **Token 所属用户的真实 username**（脚本通过 `GET /user` 自动解析）
+# 认证方式（由 config.sh 的 GIT_PROTOCOL 决定，默认 https）：
+# - https：使用 `OLD_TOKEN` 通过 GitLab 的 HTTP Basic 方式鉴权
+#   用户名默认取 Token 所属用户的真实 username（脚本通过 `GET /user` 自动解析）
 #   也可用 config.sh 的 OLD_GIT_USER / OLD_GIT_PASSWORD 覆盖
-# - 注意：PAT 走 HTTP git 需要 GitLab >= 8.11；更老的实例须用 OLD_GIT_PASSWORD
-#   （账号密码，或 OLD_GIT_USER=oauth2 + OAuth access token）
+#   PAT 走 HTTP git 需要 GitLab >= 8.11；更老的实例须用 OLD_GIT_PASSWORD
+# - ssh：把 repos.txt 里的 HTTPS 地址换成 git@主机:路径.git，使用本机 SSH 密钥
+#   不需要 HTTP 密码；API 仍使用 OLD_TOKEN
 # - 脚本不会在日志中输出 token/密码
 #
 # 行为与重跑语义：
@@ -40,8 +41,14 @@ load_config
 init_workdir
 fix_repos_txt
 
-echo "[INFO] STEP 4: mirror clone"
+echo "[INFO] STEP 4: mirror clone (${GIT_PROTOCOL:-https})"
 
+if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
+  echo "[INFO] git transport: ssh（本机 SSH 密钥；repos.txt 仍是 HTTPS，clone 时替换前缀）"
+elif [[ "${GIT_PROTOCOL:-https}" != "https" ]]; then
+  echo "[ERROR] GIT_PROTOCOL 只能是 https 或 ssh，当前为: ${GIT_PROTOCOL}" >&2
+  exit 1
+else
 # git HTTP 认证凭据：
 # - 用户名：优先 OLD_GIT_USER，否则用 OLD_TOKEN 所属用户的真实 username
 #   （Basic 认证不接受 oauth2 作为 PAT 用户名；oauth2 仅适用于 OAuth access token）
@@ -88,6 +95,7 @@ else
   OLD_AUTH_PASS="$OLD_TOKEN"
   echo "[INFO] git HTTP auth user: ${OLD_AUTH_USER} (password = OLD_TOKEN)"
 fi
+fi
 
 while IFS= read -r line || [[ -n "${line:-}" ]]; do
   [[ -z "${line:-}" ]] && continue
@@ -101,18 +109,35 @@ while IFS= read -r line || [[ -n "${line:-}" ]]; do
     continue
   fi
 
-  echo "[CLONE] $REPO_URL"
+  if ! clone_url=$(git_transport_url "$REPO_URL"); then
+    exit 1
+  fi
+  echo "[CLONE] $clone_url"
 
   # GIT_TERMINAL_PROMPT=0 禁止交互式输入：凭据缺失/被拒时直接报错，避免卡在密码输入
-  # 凭据通过环境变量传给 helper，避免密码出现在 argv（ps 可见）或因特殊字符破坏引号
-  if ! GIT_AUTH_USER="$OLD_AUTH_USER" GIT_AUTH_PASS="$OLD_AUTH_PASS" GIT_TERMINAL_PROMPT=0 \
-    git -c 'credential.helper=!f() { echo "username=$GIT_AUTH_USER"; echo "password=$GIT_AUTH_PASS"; }; f' \
-    clone --mirror "$REPO_URL" "$dir"; then
+  # HTTPS 凭据通过环境变量传给 helper，避免密码出现在 argv（ps 可见）
+  clone_ok=0
+  if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
+    GIT_SSH_COMMAND="${GIT_SSH_COMMAND:-ssh -o BatchMode=yes}" \
+      GIT_TERMINAL_PROMPT=0 \
+      git clone --mirror "$clone_url" "$dir" && clone_ok=1 || true
+  else
+    GIT_AUTH_USER="$OLD_AUTH_USER" GIT_AUTH_PASS="$OLD_AUTH_PASS" GIT_TERMINAL_PROMPT=0 \
+      git -c 'credential.helper=!f() { echo "username=$GIT_AUTH_USER"; echo "password=$GIT_AUTH_PASS"; }; f' \
+      clone --mirror "$clone_url" "$dir" && clone_ok=1 || true
+  fi
+
+  if [[ "$clone_ok" -ne 1 ]]; then
     # clone 失败时 git 可能留下不完整目录；清掉以免下次被 [SKIP] 误判
     rm -rf -- "$dir"
-    echo "[ERROR] clone 失败：$REPO_URL" >&2
-    echo "[HINT] 请确认密码/OAuth token 正确，且该账号有权限读取此仓库。" >&2
-    echo "[HINT] 也可改用 SSH 克隆。详见 README「认证说明」。" >&2
+    echo "[ERROR] clone 失败：$clone_url" >&2
+    if [[ "${GIT_PROTOCOL:-https}" == "ssh" ]]; then
+      echo "[HINT] 请确认公钥已加到旧 GitLab，且该账号有权限读取此仓库。" >&2
+      echo "[HINT] 先执行 ssh -T git@<主机> 写入 known_hosts。详见 README「使用 SSH 传输」。" >&2
+    else
+      echo "[HINT] 请确认密码/OAuth token 正确，且该账号有权限读取此仓库。" >&2
+      echo "[HINT] 也可把 GIT_PROTOCOL 设为 ssh。详见 README「认证说明」。" >&2
+    fi
     exit 1
   fi
 

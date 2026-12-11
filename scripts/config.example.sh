@@ -61,6 +61,12 @@ OLD_GIT_PASSWORD=""   # 留空 = 用 OLD_TOKEN 作为密码（仅真正的 PAT �
 WORKDIR="./gitlab-migration"  # 工作目录（存放 repos.txt、镜像仓库、日志等）
 CONCURRENCY=6                 # 步骤 5 并行 push 的并发数
 
+# 步骤 4/5 的 git 传输方式（API 仍使用 OLD_TOKEN / NEW_TOKEN）
+# - https：使用 repos.txt / NEW_GITLAB 的 HTTP(S) 地址（默认）
+# - ssh  ：脚本把地址换成 git@主机:命名空间/项目.git，走本机 SSH 密钥
+#          公钥需加到旧、新 GitLab 上有读/写权限的账号；先 ssh -T git@主机 确认能登录
+GIT_PROTOCOL="https"
+
 # ---------------------------------------------------------------------------
 # 可见性迁移
 # ---------------------------------------------------------------------------

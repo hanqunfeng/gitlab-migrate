@@ -30,6 +30,7 @@
 # - gitlab_curl_json            发起 API 请求并校验 JSON（检测登录页/重定向）
 # - gitlab_fetch_members        拉取 members/members(all) 的分页列表（逐行输出 JSON 对象）
 # - resolve_user_namespace_id   解析目标实例用户 namespace_id（用于创建个人项目）
+# - git_transport_url           按 GIT_PROTOCOL 把 HTTP(S) 仓库地址换成 clone/push 用的地址
 #
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -64,6 +65,54 @@ fix_repos_txt() {
   local f="repos.txt"
   [[ -s "$f" ]] || return 0
   [[ $(tail -c1 "$f") == $'\n' ]] || echo >> "$f"
+}
+
+# 按 GIT_PROTOCOL 得到实际 clone/push 地址。repos.txt 与 NEW_GITLAB 仍是 HTTP(S)。
+# - https（默认）：原样返回
+# - ssh：https://host[:port]/group/project.git -> git@host:group/project.git
+#   HTTP 端口不会带进 SSH 地址；SSH 默认走 22，自定义端口请用 ~/.ssh/config
+git_transport_url() {
+  local url=$1
+  local proto=${GIT_PROTOCOL:-https}
+  local rest hostport host path
+
+  case "$proto" in
+    https)
+      printf '%s\n' "$url"
+      return 0
+      ;;
+    ssh)
+      ;;
+    *)
+      echo "[ERROR] GIT_PROTOCOL 只能是 https 或 ssh，当前为: ${proto}" >&2
+      return 1
+      ;;
+  esac
+
+  if [[ "$url" == git@*:* ]]; then
+    printf '%s\n' "$url"
+    return 0
+  fi
+
+  rest=${url#http://}
+  rest=${rest#https://}
+  if [[ "$rest" == "$url" ]]; then
+    echo "[ERROR] 无法把仓库地址转成 SSH: $url" >&2
+    return 1
+  fi
+
+  hostport=${rest%%/*}
+  path=${rest#*/}
+  path=${path#/}
+  host=${hostport%%:*}
+  host=${host#*@}
+
+  if [[ -z "$host" || -z "$path" || "$path" == "$rest" ]]; then
+    echo "[ERROR] 无法把仓库地址转成 SSH: $url" >&2
+    return 1
+  fi
+
+  printf 'git@%s:%s\n' "$host" "$path"
 }
 
 # 解析 repos.txt 一行（兼容旧格式 namespace|project|url）

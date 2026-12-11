@@ -59,8 +59,8 @@ chmod +x gitlab-migrate.sh gitlab-migrate-users.sh scripts/*.sh
 ./gitlab-migrate.sh 1    # 拉取项目列表
 ./gitlab-migrate.sh 2    # 创建 Group（跳过个人 namespace）
 ./gitlab-migrate.sh 3    # 创建 Project
-./gitlab-migrate.sh 4    # Mirror clone
-./gitlab-migrate.sh 5    # Push
+./gitlab-migrate.sh 4    # Mirror clone（仓库多/体积大时较耗时，建议 nohup）
+./gitlab-migrate.sh 5    # Push（同上）
 ./gitlab-migrate.sh 6    # 查看汇总
 
 # 5. 可选：把已创建 Group/Project 的可见性回填为旧实例的值
@@ -155,6 +155,7 @@ cp scripts/config.example.sh scripts/config.sh
 | `OLD_TOKEN` | 源实例 PAT，需 `read_repository` 或 `api` 权限 |
 | `NEW_TOKEN` | 目标实例 PAT，需 `api` + `write_repository` 权限 |
 | `CONCURRENCY` | 步骤 5 并行 push 数量，默认 `6` |
+| `GIT_PROTOCOL` | 步骤 4/5 的 git 传输：`https`（默认）或 `ssh`。API 仍用 Token；`ssh` 时脚本把 HTTPS 地址换成 `git@主机:路径.git` |
 | `MIGRATE_VISIBILITY` | 是否对齐旧实例可见性，默认 `true`；设为 `false` 则沿用目标实例默认值 |
 | `OLD_GITLAB_API_VERSION` | 源实例 API 版本，见下表，默认 `v3` |
 | `NEW_GITLAB_API_VERSION` | 目标实例 API 版本，**固定填 `v4`**，默认 `v4` |
@@ -266,7 +267,7 @@ INCLUDE_BLOCKED_USERS="personal"   # 只收集拥有个人项目的 blocked 用�
 ./gitlab-migrate-users.sh 2        # 在新实例创建用户（须在步骤 3 之前）
 
 ./gitlab-migrate.sh 3              # 建 Project（个人项目此时可正确创建）
-./gitlab-migrate.sh 4 5 6          # clone / push / 汇总
+./gitlab-migrate.sh 4 5 6          # clone / push / 汇总（仓库多时建议 nohup，见「步骤 4/5 耗时与后台运行」）
 
 ./gitlab-migrate-users.sh 3        # 同步成员关系
 ./gitlab-migrate-users.sh 4        # 可选：把旧实例 blocked 的账号重新 block
@@ -366,6 +367,37 @@ FORCE=true ./gitlab-migrate.sh 7 # 跳过确认（脚本化场景）
 ./scripts/user-step-01-fetch-users.sh
 ```
 
+### 步骤 4/5 耗时与后台运行
+
+步骤 4（串行 `git clone --mirror`）和步骤 5（并行 `git push --mirror`）会搬运全部仓库数据。仓库数量多或单仓体积大时，往往需要数小时甚至更久，不适合长时间挂着交互终端。
+
+建议用 `nohup` 后台执行，并提前在 `scripts/config.sh` 配好 git 凭据（尤其是 `OLD_GIT_PASSWORD`）：`nohup` 为非交互环境，无法弹出密码提示。
+
+```bash
+# 分别后台跑步骤 4、5（日志写入当前目录）
+nohup ./gitlab-migrate.sh 4 > step4-clone.log 2>&1 &
+nohup ./gitlab-migrate.sh 5 > step5-push.log 2>&1 &
+
+# 或一次跑完 clone / push / 汇总
+nohup ./gitlab-migrate.sh 4 5 6 > migrate-456.log 2>&1 &
+
+# 查看进度
+tail -f step4-clone.log
+# 或
+tail -f migrate-456.log
+```
+
+走 HTTPS 时，单个仓库很大，clone 或 push 可能中途断开，日志里常见 `RPC failed; curl 56`、`unexpected eof while reading` 或 `the remote end hung up unexpectedly`。先把 git 的 HTTP 缓冲调到 500MB 再重跑：
+
+```bash
+git config --global http.postBuffer 524288000
+./gitlab-migrate.sh 4
+```
+
+这是本机 git 的全局设置，对后续 HTTPS clone/push 都生效。仍反复失败时，再改 `GIT_PROTOCOL="ssh"`（见「使用 SSH 传输」）。
+
+步骤 4 已 clone 的本地裸仓库会自动跳过，中断后可继续用同一命令续跑。步骤 5 不会自动跳过已成功项，可按 `success.log` / `fail.log` 自行决定是否复跑。
+
 ## 认证说明
 
 ### API 与 git 是两套凭据
@@ -384,9 +416,9 @@ git HTTP 可接受的凭据：
 | 账号密码 | GitLab 用户名 | 登录密码 | 所有版本（旧实例推荐） |
 | OAuth access token | `oauth2` | OAuth token | 支持 OAuth 的版本 |
 | Personal Access Token | Token 所属用户 | PAT | GitLab >= 8.11 |
-| SSH | — | — | 所有版本 |
+| SSH | — | — | 所有版本。在 `config.sh` 设 `GIT_PROTOCOL="ssh"`，见下方 |
 
-推荐做法（旧实例）：在 `scripts/config.sh` 里设置
+推荐做法（旧实例走 HTTPS）：在 `scripts/config.sh` 里设置
 
 ```bash
 OLD_GIT_USER="hanqunfeng"
@@ -394,6 +426,31 @@ OLD_GIT_PASSWORD="your-login-password"
 ```
 
 或者直接交互运行 `./gitlab-migrate.sh 4`，脚本检测到 `private_token` 后会提示输入密码（密码不落盘）。
+
+### 使用 SSH 传输
+
+`repos.txt` 和 `OLD_GITLAB` / `NEW_GITLAB` 保持 HTTPS。`GIT_PROTOCOL="ssh"` 时，步骤 4/5 自行替换前缀：
+
+```text
+https://gitlab.example.com/group/project.git
+git@gitlab.example.com:group/project.git
+```
+
+API（步骤 1–3、7 和用户迁移）仍然使用 `OLD_TOKEN` / `NEW_TOKEN`。SSH 只替代 git clone / push。
+
+1. 本机生成密钥（已有可跳过），把公钥加到旧、新 GitLab 上有读/写权限的账号。
+2. 先确认能登录，避免 `nohup` 时卡在主机指纹确认：
+
+```bash
+ssh -T git@旧GitLab主机
+ssh -T git@新GitLab主机
+```
+
+3. 在 `scripts/config.sh` 设置 `GIT_PROTOCOL="ssh"` 后执行步骤 4、5。未设置时默认 `https`，已有配置不用改。
+
+中途从 HTTPS 改成 SSH 再跑：步骤 4 已存在的本地裸仓库仍 `[SKIP]`，不会重克隆；失败时删掉的残缺目录会用 SSH 重新 clone。步骤 5 会把所有本地裸仓库再 push 一次（含已成功项），远端没有被人改过时只是再对齐 refs。
+
+SSH 默认端口 22。实例若使用其他端口，在 `~/.ssh/config` 里为该主机指定 `Port`。
 
 手动测试 clone 示例：
 
