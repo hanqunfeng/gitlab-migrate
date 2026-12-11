@@ -21,6 +21,7 @@
 # - fix_repos_txt               修复 repos.txt 末尾无换行导致 while read 漏行的问题
 # - read_repo_fields            解析 repos.txt 行，输出到 REPO_* 变量（兼容旧格式）
 # - resolve_api_version         读取 OLD_GITLAB_API_VERSION / NEW_GITLAB_API_VERSION
+# - resolve_token_username      解析 Token 所属用户名（HTTP git 认证需真实用户名）
 # - urlencode                   URL 编码（GitLab API 路径参数必须编码斜杠）
 # - gitlab_curl_json            发起 API 请求并校验 JSON（检测登录页/重定向）
 # - gitlab_fetch_members        拉取 members/members(all) 的分页列表（逐行输出 JSON 对象）
@@ -152,6 +153,28 @@ resolve_api_version() {
   else
     echo "${NEW_GITLAB_API_VERSION:-v4}"
   fi
+}
+
+# 解析 Token 所属用户名（用于 HTTP git 认证）
+# 注意：HTTP git 的 Basic 认证并不接受 "oauth2" 作为 Private Token / PAT 的用户名
+# （"oauth2" 仅适用于 OAuth access token）。旧版 GitLab 会校验 token 属于该登录用户，
+# 因此必须使用 Token 所属用户的真实 username。
+# 用法: resolve_token_username old|new
+resolve_token_username() {
+  local which=${1:-old}
+  local gitlab_url token api_ver resp
+
+  if [[ "$which" == "old" ]]; then
+    gitlab_url=$OLD_GITLAB
+    token=$OLD_TOKEN
+  else
+    gitlab_url=$NEW_GITLAB
+    token=$NEW_TOKEN
+  fi
+  api_ver=$(resolve_api_version "$which")
+
+  resp=$(gitlab_curl_json "$gitlab_url" "$token" "$api_ver" "/user") || return 1
+  echo "$resp" | jq -r '.username // empty'
 }
 
 # 带 Token 的 API 请求；若返回 HTML 登录页则报错（常见于路径未编码或 API 版本错误）

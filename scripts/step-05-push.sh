@@ -22,7 +22,8 @@
 #
 # 认证方式：
 # - 使用 `NEW_TOKEN` 通过 GitLab 的 HTTP Basic 方式鉴权
-# - 用户名固定用 `oauth2`（GitLab 对 PAT 的常见占位用户名），密码为 token
+# - 用户名优先使用 **Token 所属用户的真实 username**（脚本通过 `GET /user` 自动解析）；
+#   解析失败时回退 `oauth2`（仅现代 v4 会忽略 Basic 用户名，直接用 token 校验）
 # - 脚本不会在日志中输出 token（但请注意不要在命令行历史中直接回显 token）
 #
 # 行为与重跑语义：
@@ -41,6 +42,15 @@ load_config
 init_workdir
 
 echo "[INFO] STEP 5: push to new GitLab"
+
+# Basic 认证用户名优先用 Token 所属用户；解析失败时回退 oauth2（现代 v4 忽略用户名）
+NEW_GIT_USER=$(resolve_token_username new 2>/dev/null) || true
+if [[ -z "${NEW_GIT_USER:-}" ]]; then
+  NEW_GIT_USER="oauth2"
+  echo "[WARN] 无法解析 NEW_TOKEN 所属用户名，回退使用 oauth2（仅现代 v4 可用）"
+else
+  echo "[INFO] git HTTP auth user: ${NEW_GIT_USER}"
+fi
 
 push_repo() {
   local dir=${1#./}  # 去掉 find 输出的 ./ 前缀
@@ -63,8 +73,10 @@ push_repo() {
   # 因为 xargs 并行运行在“独立的子 bash 进程”中，所以 cd 不会影响主进程。
   cd "$dir"
 
-  # 使用 NEW_TOKEN 认证 push；日志中不暴露 token
-  git -c "credential.helper=!f() { echo \"username=oauth2\"; echo \"password=${NEW_TOKEN}\"; }; f" \
+  # 使用 NEW_TOKEN 认证 push；用户名见 NEW_GIT_USER，日志中不暴露 token
+  # GIT_TERMINAL_PROMPT=0：凭据缺失/被拒时直接失败，避免等待交互输入而挂起
+  GIT_TERMINAL_PROMPT=0 \
+    git -c "credential.helper=!f() { echo \"username=${NEW_GIT_USER}\"; echo \"password=${NEW_TOKEN}\"; }; f" \
     push --mirror "$url" \
     && echo "[OK] $group/$project" >> ../../success.log \
     || echo "[FAIL] $group/$project" >> ../../fail.log
@@ -78,6 +90,7 @@ push_repo() {
 export -f push_repo
 export NEW_GITLAB
 export NEW_TOKEN
+export NEW_GIT_USER
 
 find . -type d -name "*.git" | xargs -n 1 -P $CONCURRENCY bash -c '
   push_repo "$0"

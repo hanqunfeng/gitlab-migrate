@@ -1,8 +1,8 @@
 # GitLab API 指南（v3 与 v4 对比）
 
-本文档介绍 GitLab REST API 的 **v3** 与 **v4** 差异，并结合本仓库迁移工具的实际调用场景说明：如何判断版本、常见接口对比、v4 独有能力，以及排障要点。
+本文档介绍 GitLab REST API 的 **v3** 与 **v4** 差异，并结合本仓库迁移工具的实际调用场景说明：如何判断版本、常见接口对比、v4 新增与完善的能力，以及排障要点。
 
-> 官方背景：GitLab 自 **9.0** 起引入并推荐 **API v4**；**9.5** 起 v3 停止支持；**11.0** 起 v3 被完全移除。现代实例（11.0+）只能使用 v4。
+> 官方背景：GitLab 自 **9.0** 起引入并推荐 **API v4**；**9.5** 起 v3 弃用（不再支持）；**11.0** 起 v3 被完全移除。现代实例（11.0+）只能使用 v4。
 
 ## 版本生命周期
 
@@ -10,7 +10,7 @@
 |-------------|--------|--------|
 | 8.x | 默认 API | 不可用 |
 | 9.0 | 仍可用，但不推荐 | 引入并推荐使用 |
-| 9.5（2017-08-22） | **停止支持（Unsupported）** | 推荐使用 |
+| 9.5（2017-08-22） | **弃用（Deprecated，仍可用但不再支持）** | 推荐使用 |
 | 11.0+ | **已删除（Removed）** | 唯一可用 REST API |
 
 ## 如何判断实例使用 v3 还是 v4
@@ -22,12 +22,14 @@
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v4/version" | jq .
 
-# 探测 v3（仅旧实例可能成功，gitlab 8.13 以后才加入 /version 这个接口）
+# 探测 v3（仅旧实例可能成功；/version 是 GitLab 8.13 起才提供的接口）
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v3/version" | jq .
 ```
 
 能返回 JSON（含 `version` 字段）的路径，即为该实例应使用的 API 版本。
+
+> 若两个 `/version` 都拿不到 JSON（典型情况：GitLab < 8.13，请求会被 302 到登录页），改用项目列表接口兜底探测：能返回数组的 `/api/v3/projects?per_page=1` 或 `/api/v4/projects?per_page=1`，即为可用版本；两者都可用时优先 v4。
 
 本仓库 `scripts/config.sh` 中：
 
@@ -55,9 +57,9 @@ USERNAME="hanqunfeng"
 USER_ID="42"
 NAMESPACE_ID="123"
 
-# URL 编码（含斜杠的路径必须编码）
-ENCODED_PATH=$(jq -nr --arg v "$PROJECT_PATH" '$v|@uri')
-ENCODED_USER_PATH=$(jq -nr --arg v "$USER_PROJECT_PATH" '$v|@uri')
+# URL 编码（斜杠 → %2F；末段的点号 → %2E，避免被 Rails 当成响应格式）
+ENCODED_PATH=$(jq -nr --arg v "$PROJECT_PATH" '$v|@uri|gsub("\\."; "%2E")')
+ENCODED_USER_PATH=$(jq -nr --arg v "$USER_PROJECT_PATH" '$v|@uri|gsub("\\."; "%2E")')
 ```
 
 ### 基础 URL 格式
@@ -81,7 +83,7 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v3/projects?per_page=10" | jq .
 ```
 
-创建`Personal Access Token（PAT）`时分配的常见权限（迁移相关）, `Private Token` 拥有全部权限：
+创建 `Personal Access Token（PAT）` 时分配的常见权限（迁移相关）；旧版 `Private Token` 等价于该用户的全部 API 权限：
 
 | 操作 | 建议 scope |
 |------|------------|
@@ -105,11 +107,13 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 bash 中可用 `jq` 编码：
 
 ```bash
-ENCODED_PATH=$(jq -nr --arg v "$PROJECT_PATH" '$v|@uri')
+ENCODED_PATH=$(jq -nr --arg v "$PROJECT_PATH" '$v|@uri|gsub("\\."; "%2E")')
 
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v4/projects/${ENCODED_PATH}" | jq .
 ```
+
+> `jq` 的 `@uri` 只按 RFC 3986 编码保留字符，**不会编码 `.`**。GitLab（Rails）会把路径末段的 `.xxx` 当成响应格式，例如 `ns/foo_1.1_bar` 会被解析成 `id=ns/foo_1` + `format=1_bar`，返回 302/HTML。因此这里额外把 `.` 替换成 `%2E`；`%2E` 在正常路径参数中与 `.` 等价。
 
 ### 分页（基本相同）
 
@@ -154,19 +158,23 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 |------|----|----|
 | 端点 | `GET /api/v3/projects` | `GET /api/v4/projects` |
 | 分页 | `per_page` + `page` | `per_page` + `page` |
-| 简化字段 | `simple=true` | `simple=true` |
+| 简化字段 | `simple=true`（部分旧版会裁掉 namespace） | `simple=true`（旧版 v4 同样可能裁掉 namespace） |
 
-> **v3 兼容提示（迁移场景常见）**：部分旧版 GitLab 在 `GET /api/v3/projects` 下可能只返回“对当前 token 用户可见/有关联”的项目集合，即便该用户在 Web UI 中是管理员，也可能出现“拿不到未授权项目”的情况。  
-> 这时可改用 `GET /api/v3/projects/all` 拉取更完整的实例项目列表（脚本迁移步骤 1 即属于此类场景）。  
+> **v3 兼容提示（迁移场景常见）**：部分旧版 GitLab 在 `GET /api/v3/projects` 下可能只返回“对当前 token 用户可见/有关联”的项目集合，即便该用户在 Web UI 中是管理员，也可能出现“拿不到未授权项目”的情况。
+> 这时可改用 `GET /api/v3/projects/all` 拉取更完整的实例项目列表（**仅管理员 Token 可用**；脚本迁移步骤 1 即属于此类场景）。
+>
+> **`/projects/all` 仅在 8.17 及更早的 v3 中存在**：GitLab 9.0 起该端点已移除，此时 v3 的 `GET /projects` 对管理员会返回全部可见项目，直接用它即可。
 >
 > - **不带 `all`**：更偏向“当前用户可见/相关”的项目集合（不同旧版本行为可能不完全一致）。
-> - **带 `all`（`/projects/all`）**：更偏向“实例范围的项目集合”（更适合迁移时生成全量 `repos.txt`）。
+> - **带 `all`（`/projects/all`）**：实例范围的项目集合（仅管理员；更适合迁移时生成全量 `repos.txt`）。
+>
+> **`simple=true` 的坑**：`simple` 会裁剪返回字段。v3 从 8.10 起、v4 早期（如 9.x/10.x）的 `simple=true` 只返回 id/url/name/path，**不返回 `namespace`**，因此无法再用 `namespace.kind` / `owner_id` 判断项目类型；8.9 及更早的 v3 会直接忽略该参数，较新的 v4 才会在 `simple` 结果里保留 `namespace`。需要判断 namespace 类型时不要带 `simple=true`（或先用一条数据确认该实例是否忽略该参数）。
 
 **namespace 类型识别差异（重要）**：
 
 | 字段 | v3 | v4 |
 |------|----|----|
-| `namespace.kind` | 通常**不存在** | 存在：`group` / `user` |
+| `namespace.kind` | 8.16 之前的版本不返回 | 存在：`group` / `user` |
 | 推断个人项目 | 看 `namespace.owner_id` 是否有值 | 优先用 `namespace.kind == "user"` |
 
 本仓库步骤 1 的逻辑：
@@ -183,21 +191,21 @@ end
 ```
 
 ```bash
-# v4：拉取项目列表（simple 减少字段体积）
+# v4：拉取项目列表（不要带 simple，需保留 namespace 字段）
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v4/projects?per_page=100&page=1&simple=true" | jq .
+  "$GITLAB/api/v4/projects?per_page=100&page=1" | jq .
 
 # v3：拉取项目列表（部分旧版本可能会缺少未授权项目）
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v3/projects?per_page=100&page=1&simple=true" | jq .
+  "$GITLAB/api/v3/projects?per_page=100&page=1" | jq .
 
-# v3：拉取“全量”项目列表（迁移场景更推荐，用于避免遗漏项目）
+# v3：拉取“全量”项目列表（仅管理员；仅 8.17 及更早版本有，9.0 起该端点已移除）
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v3/projects/all?per_page=100&page=1&simple=true" | jq .
+  "$GITLAB/api/v3/projects/all?per_page=100&page=1" | jq .
 
 # v4：只看 namespace.kind / owner_id（便于区分 group/user 项目）
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
-  "$GITLAB/api/v4/projects?per_page=100&page=1&simple=true" \
+  "$GITLAB/api/v4/projects?per_page=100&page=1" \
   | jq '.[] | {path, namespace: {path: .namespace.path, kind: .namespace.kind, owner_id: .namespace.owner_id}}'
 ```
 
@@ -208,7 +216,7 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 | 端点 | `GET /api/v3/projects/:id_or_encoded_path` | `GET /api/v4/projects/:id_or_encoded_path` |
 | 路径编码 | 需要 | 需要 |
 
-v4 返回的 `namespace` 信息更完整（含 `kind`），便于区分 Group 项目与个人项目。
+v4 返回的 `namespace` 信息更完整（含 `kind`）；v3 从 8.16 起项目响应里的 `namespace` 也含 `kind`，更早版本没有。
 
 ```bash
 # v4：按编码路径获取 group 项目
@@ -281,7 +289,7 @@ curl -s --request POST \
 name=<project>&namespace_id=<namespace_id>
 ```
 
-> v4 通过 `namespace_id` 明确指定项目归属（Group 或用户个人命名空间），是本仓库创建个人项目的关键。
+> 创建项目时通过 `namespace_id` 明确指定归属（v3/v4 都支持；本仓库在目标 v4 实例上用它创建 Group 项目和个人项目）。
 
 ```bash
 # v4：检查项目是否存在（200=存在，404=不存在）
@@ -326,10 +334,12 @@ curl -s --request POST \
 
 | 操作 | v3 | v4 |
 |------|----|----|
-| 按 username 查找 | `GET /api/v3/users?username=<name>` | `GET /api/v4/users?username=<name>` |
+| 按 username 查找 | `GET /api/v3/users?username=<name>`（8.4 之前不支持，见下） | `GET /api/v4/users?username=<name>` |
 | 按 search 查找 | `GET /api/v3/users?search=<q>` | `GET /api/v4/users?search=<q>` |
 | 获取用户详情 | `GET /api/v3/users/:id` | `GET /api/v4/users/:id` |
 | 创建用户 | `POST /api/v3/users` | `POST /api/v4/users` |
+
+> **v3 的 `?username=` 不可靠**：GitLab 8.4 之前的 v3 不支持该参数，会把它忽略并直接返回用户列表第一页。此时应按「`?username=` → `?search=` → 分页扫描并精确匹配 `username`」三级兜底，本仓库 `lookup_user_id_by_username` 即按此实现。
 
 创建用户时本仓库使用的 v4 参数：
 
@@ -339,8 +349,9 @@ email=...&username=...&name=...&reset_password=true&skip_confirmation=true
 
 | 参数 | v3 | v4 | 说明 |
 |------|----|----|------|
-| `skip_confirmation` | 可能不支持或行为不同 | 支持 | 跳过邮箱确认，便于批量迁移 |
-| `reset_password` | 视版本而定 | 支持 | 发送密码重置邮件 |
+| `skip_confirmation` | 9.1+ 支持（更早版本用 `confirm=false`） | 支持 | 跳过邮箱确认，便于批量迁移 |
+| `confirm` | 9.0 及更早版本支持（传 `false` 跳过确认） | — | 旧版 v3 跳过邮箱确认的参数 |
+| `reset_password` | 9.0+ 支持 | 支持 | 发送密码重置邮件 |
 
 ```bash
 # v4：按 username 查找用户
@@ -361,7 +372,7 @@ curl -s --request POST \
   --data "email=han@example.com&username=$USERNAME&name=Han%20Qunfeng&reset_password=true&skip_confirmation=true" \
   "$GITLAB/api/v4/users" | jq .
 
-# v3：按 username 查找用户
+# v3：按 username 查找用户（8.4 之前会忽略该参数；建议改用 ?search= 并精确匹配）
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v3/users?username=$USERNAME" | jq .
 
@@ -369,10 +380,10 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v3/users/$USER_ID" | jq .
 
-# v3：创建用户（参数因旧版本而异，仅供参考）
+# v3：创建用户（7.x–9.0 用 confirm=false 跳过确认；9.1+ 改用 skip_confirmation=true）
 curl -s --request POST \
   --header "PRIVATE-TOKEN: $TOKEN" \
-  --data "email=han@example.com&username=$USERNAME&name=Han%20Qunfeng&password=TempPass123&confirmed_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  --data "email=han@example.com&username=$USERNAME&name=Han%20Qunfeng&password=TempPass123&confirm=false" \
   "$GITLAB/api/v3/users" | jq .
 ```
 
@@ -393,7 +404,7 @@ curl -s --request POST \
 | 场景 | v3 做法 | v4 做法 |
 |------|---------|---------|
 | Group 继承成员 | 必须单独拉 Group members；项目 members 拿不到继承权限 | 可用 `members/all` 一次拿到继承成员 |
-| 个人项目 members 为空 | 正常；权限在 **owner** 上，需从 `project.owner` / `namespace.owner_id` 收集 | 同样可能为空；也可用 owner 信息补充 |
+| 个人项目 members 为空 | 可能为空（部分旧版会把 owner 直接列为成员）；为空时从 `project.owner` / `namespace.owner_id` 收集 | 同样可能为空；也可用 owner 信息补充 |
 
 本仓库用户步骤 1 的策略：
 
@@ -452,15 +463,17 @@ curl -s --request PUT \
   "$GITLAB/api/v4/projects/${ENCODED_PATH}/members/$USER_ID" | jq .
 ```
 
-### 8）Namespaces（v4 独有，迁移关键）
+### 8）Namespaces（迁移关键）
 
 | 项目 | v3 | v4 |
 |------|----|----|
-| 端点 | **无独立 Namespaces API** | `GET /api/v4/namespaces` |
-| 搜索 | — | `?search=<username>` |
-| 返回 `kind` | — | `group` / `user` |
+| 端点 | `GET /api/v3/namespaces` | `GET /api/v4/namespaces` |
+| 搜索 | `?search=<username>` | `?search=<username>` |
+| 返回 `kind` | `group` / `user`（7.12 前仅管理员可调用） | `group` / `user` |
 
-本仓库用 v4 `/namespaces` 解析用户个人 `namespace_id`，以便在个人命名空间下创建项目：
+本仓库用 `/namespaces` 解析用户个人 `namespace_id`，以便在个人命名空间下创建项目（目标实例为 v4；v3 实例同样可用）：
+
+> 注意：8.16 之前的项目响应里 `namespace` 对象没有 `kind`（个人项目可看 `namespace.owner_id`），但 `/namespaces` 接口本身一直会返回 `kind`（7.12 之前仅管理员可调用）。
 
 ```bash
 # v4：搜索用户个人命名空间（本仓库步骤 3 同款）
@@ -471,23 +484,25 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 # v4：回退方案——从用户详情获取 namespace_id
 curl -s --header "PRIVATE-TOKEN: $TOKEN" \
   "$GITLAB/api/v4/users?username=$USERNAME" \
-  | jq '.[0] | {id, username, namespace_id}'
+  | jq --arg u "$USERNAME" '[.[] | select(.username == $u)] | first | {id, username, namespace_id}'
 ```
 
-回退方案：`GET /api/v4/users/:id` 读取 `namespace_id` 字段。
+回退方案：`GET /api/v4/users/:id` 读取 `namespace_id` 字段（该字段仅在**管理员**响应中返回）。
+
+> `namespace_id` 只有管理员响应才有；且该接口返回的是数组，若改用 `?search=`（或在不支持 `?username=` 的旧实例上），需先按 `username` 精确匹配再取值，不要直接取 `.[0]`。
 
 ---
 
-## v4 独有能力概览
+## v4 新增与完善的能力概览
 
-除上述迁移相关差异外，v4 相对 v3 还引入/完善了大量能力。以下按类别列举，并给出 **v4 完整 curl 示例**（v3 均不可用或极不完整）。
+除上述迁移相关差异外，v4 相对 v3 还引入/完善了大量能力。以下按类别列举，并给出 **v4 完整 curl 示例**（v3 时代部分能力已存在，这里只列 v4 新增或明显完善的项）。
 
 ### REST API 设计与一致性
 
 - 更规范的 REST 资源命名与 HTTP 动词
 - 更统一的错误响应格式（`message` / `error` 字段）
-- 更完善的分页头（`X-Total`、`X-Total-Pages`、`X-Page` 等，视端点而定）
-- 支持用 **numeric id** 或 **URL 编码 path** 访问多数资源
+- 分页头（`X-Total`、`X-Total-Pages`、`X-Page` 等；v3 也有，视端点而定）
+- 支持用 **numeric id** 或 **URL 编码 path** 访问多数资源（v3 同样支持）
 
 ```bash
 # 查看分页响应头
@@ -513,7 +528,7 @@ curl -s --request POST \
 
 ### 命名空间与组织结构
 
-- `/namespaces` API：统一查询 Group 与用户命名空间（见上文 [8）Namespaces](#8namespacesv4-独有迁移关键)）
+- `/namespaces` API：统一查询 Group 与用户命名空间（v3 也有；见上文 [8）Namespaces](#8namespaces迁移关键)）
 - `namespace.kind` 字段：明确区分 `group` / `user`
 - 更完善的 Subgroup、共享 Group 等管理能力
 
@@ -531,7 +546,7 @@ curl -s --request POST \
 
 ### CI/CD 与 DevOps
 
-- Pipeline / Job / Artifact / Runner 等现代 CI API
+- Pipeline / Job / Artifact / Runner 等 CI API（v3 已有基础版本，v4 更完整）
 - 环境（Environments）、部署（Deployments）
 - 容器镜像仓库（Container Registry）API
 - Package Registry（Maven/NuGet 等）API
@@ -566,8 +581,8 @@ curl -s --header "PRIVATE-TOKEN: $TOKEN" \
 
 ### 集成与自动化
 
-- Webhook 管理更完善
-- Deploy Tokens / Deploy Keys
+- Webhook 管理更完善（v3 已有 Project Hooks）
+- Deploy Tokens（v4 新增）/ Deploy Keys（v3 已有）
 - Project Access Tokens / Group Access Tokens
 - 更完整的 Integrations API
 
@@ -598,8 +613,8 @@ curl -s --request POST \
 ### 其他现代能力
 
 - **GraphQL API**（`/api/graphql`）：v4 时代主推的查询方式，适合复杂聚合查询
-- Issue/MR 高级操作（时间跟踪、评审规则、审批规则等）
-- Wiki、Snippets、Milestones、Labels 等资源的完整 CRUD
+- Issue/MR 高级操作（时间跟踪、评审规则、审批规则等，v4 新增）
+- Wiki、Snippets、Milestones、Labels 等资源（v3 已有 CRUD，v4 继续完善）
 - 审计事件（Audit Events，EE）
 - Geo 复制相关 API（EE）
 
@@ -634,7 +649,7 @@ curl -s --request POST \
 
 | 迁移步骤 | 主要 API | 版本要求 |
 |----------|----------|----------|
-| 步骤 1 拉取项目 | `GET /projects`（v3 可能需 `GET /projects/all`） | 源：v3 或 v4 |
+| 步骤 1 拉取项目 | `GET /projects`（v3 8.17 及更早可能需 `GET /projects/all`） | 源：v3 或 v4 |
 | 步骤 2 创建 Group | `GET/POST /groups` | 目标：v4 |
 | 步骤 3 创建 Project | `GET/POST /projects`，`GET /namespaces` | 目标：v4 |
 | 用户步骤 1 收集用户 | `GET /groups/*/members`，`GET /projects/*/members`，v4 额外 `members/all` | 源：v3 或 v4 |
@@ -651,13 +666,14 @@ curl -s --request POST \
 常见原因：
 
 1. **路径未 URL 编码**（`group/project` 须写成 `group%2Fproject`）
-2. **API 版本与实例不匹配**（如对 11.0+ 实例访问 v3）
-3. **Token 无效或权限不足**，被重定向到登录页
+2. **路径末段含 `.xxx`**：Rails 会把最后一段的点号当成响应格式（`ns/foo_1.1_bar` → `id=ns/foo_1` + `format=1_bar`），需把 `.` 编码为 `%2E`
+3. **API 版本与实例不匹配**（如对 11.0+ 实例访问 v3）
+4. **Token 无效或权限不足**，被重定向到登录页
 
 ### v3 拉取成员为空
 
 - `/projects/:id/members` 只返回**直接成员**，不含 Group 继承
-- 个人项目 `members` 常为 `[]`，需从 `owner` / `namespace.owner_id` 收集
+- 个人项目 `members` 可能为 `[]`（部分旧版会把 owner 列为成员），为空时需从 `owner` / `namespace.owner_id` 收集
 - v3 无 `members/all`，需单独拉 Group members
 
 ### 创建用户报 username 已被使用
@@ -670,6 +686,8 @@ GitLab 的 **username 与 Group 顶级 path 共享命名空间**。若误将个�
 curl -s --header "PRIVATE-TOKEN: $TOKEN" "$GITLAB/api/v4/version" | jq .   # 有 JSON → v4
 curl -s --header "PRIVATE-TOKEN: $TOKEN" "$GITLAB/api/v3/version" | jq .   # 有 JSON → v3（仅旧实例）
 ```
+
+> 若两个接口都返回 302/HTML（GitLab < 8.13 没有 `/version`），改用 `GET /api/v3/projects?per_page=1` / `GET /api/v4/projects?per_page=1` 探测；两者都可用时优先 v4。
 
 ---
 

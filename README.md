@@ -345,18 +345,21 @@ INCLUDE_BLOCKED_USERS="personal"   # 只收集拥有个人项目的 blocked 用�
 
 ## 认证说明
 
-Git 操作（clone / push）通过 Personal Access Token 认证，无需手动输入用户名密码：
+Git 操作（clone / push）通过 Personal Access Token 认证，无需手动输入密码：
 
-- **用户名**: `oauth2`（GitLab PAT 惯例占位符，非真实用户名）
-- **密码**: 对应的 `OLD_TOKEN` 或 `NEW_TOKEN`
+- **用户名**：Token 所属用户的真实 `username`（步骤 4/5 会通过 `GET /user` 自动解析）
+- **密码**：对应的 `OLD_TOKEN` 或 `NEW_TOKEN`
+
+> `oauth2` 只适用于 **OAuth access token**。对 Private Token / PAT，旧版 GitLab（如 8.x）会校验「token 所属用户 == 登录用户名」，用 `oauth2` 会直接 `Authentication failed`。现代 v4（9.0+）虽然忽略 Basic 用户名、只用 token 校验，但脚本仍统一传真实用户名。
 
 手动测试 clone 示例：
 
 ```bash
 OLD_TOKEN="your_old_token"
+GIT_USER="your_username"          # Token 所属用户，可用 curl .../api/v3/user 查看
 repo="https://gitlab.example.com/group/project.git"
 
-git -c "credential.helper=!f() { echo \"username=oauth2\"; echo \"password=${OLD_TOKEN}\"; }; f" \
+git -c "credential.helper=!f() { echo \"username=${GIT_USER}\"; echo \"password=${OLD_TOKEN}\"; }; f" \
   clone --mirror "$repo" /tmp/project-test.git
 ```
 
